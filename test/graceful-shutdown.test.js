@@ -205,18 +205,30 @@ test("server.js registers both signals and both crash events, and counts every r
 // no database and no account involved.
 async function slowCensus(delayMs) {
   let hits = 0;
+  // Answers still waiting when the stand-in is stopped. stop() clears them:
+  // the "slower than the wait" case stops a five-second answer after about
+  // one, and the timer it left behind held this file open for four more
+  // seconds after its last test had passed.
+  const pending = new Set();
   const server = http.createServer((req, res) => {
     hits += 1;
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      pending.delete(timer);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ result: { addressMatches: [] } }));
     }, delayMs);
+    pending.add(timer);
   });
   await new Promise((r) => server.listen(0, r));
   return {
     url: `http://127.0.0.1:${server.address().port}/census`,
     hits: () => hits,
-    stop: () => new Promise((r) => { try { server.closeAllConnections(); } catch (_) {} server.close(() => r()); }),
+    stop: () => new Promise((r) => {
+      for (const timer of pending) clearTimeout(timer);
+      pending.clear();
+      try { server.closeAllConnections(); } catch (_) {}
+      server.close(() => r());
+    }),
   };
 }
 

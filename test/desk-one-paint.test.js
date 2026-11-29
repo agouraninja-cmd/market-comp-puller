@@ -56,9 +56,21 @@ function load(user) {
   assert.ok(src, "could not find renderMyDesk / renderDeskRest in index.html");
   const dom = makeDom();
   const pending = { portfolio: deferred(), home: deferred(), branding: deferred() };
+  // The page's own timers must not keep this file alive. Every held fill arms
+  // the DESK_FILL_MAX_MS watchdog, and with the real setTimeout the process
+  // sat for eight seconds after its last test passed, waiting for watchdogs
+  // nobody was racing any more. unref() lets the file end when its tests do.
+  // The price: a test that waits on the watchdog ALONE has nothing holding
+  // the event loop open, and node:test reports it as cancelled, not failed.
+  // No test here does; one that needs to should keep a real timer of its own.
+  const pageTimeout = (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    return timer;
+  };
   const ctx = vm.createContext({
     document: dom.document,
-    console, setTimeout, Promise,
+    console, setTimeout: pageTimeout, Promise,
     currentUser: user,
     authKnown: true,
     acctApi: () => pending.portfolio.promise,
@@ -136,12 +148,19 @@ test("a different account signing in mid-fill owns the reveal", async () => {
   const bradFill = c.run();
   c.currentUser = { id: "u-mike", email: "mike@colliers.com" };
   const mikePending = { portfolio: deferred(), home: deferred(), branding: deferred() };
-  const bradPending = c.pending;
+  // A COPY of Brad's three reads, taken before Mike's replace them. Until
+  // 2026-11-29 this was `const bradPending = c.pending`, the same object the
+  // next line overwrites, so "Brad's reads land" resolved MIKE's portfolio,
+  // Brad's own reads never landed, and `await bradFill` sat out the whole
+  // DESK_FILL_MAX_MS watchdog: eight seconds a run, proving what a timeout
+  // does rather than what a late read does.
+  const bradPending = { ...c.pending };
   Object.assign(c.pending, mikePending);
   const mikeFill = c.run();
   assert.ok(c.dom.hidden("myDesk"));
   // Brad's reads land first: nothing shows, because Mike's are still out.
   bradPending.portfolio.resolve({ items: [] });
+  bradPending.home.resolve(); bradPending.branding.resolve();
   await bradFill;
   assert.ok(c.dom.hidden("myDesk"), "Brad's late reads must not reveal Mike's half-filled desk");
   mikePending.portfolio.resolve({ items: [] });

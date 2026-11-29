@@ -16,6 +16,20 @@ with the code?**
 3. Add a line to `APPLIED.md` with the date.
 4. Commit both files together with the code change that needs them.
 
+A migration written but not run yet still gets its row in step 3, saying so
+(`**NOT YET APPLIED**`, as 067's does). Since 2026-11-29 the suite fails on a
+file with no row at all (`test/migrations.test.js`), because no row and "never
+run" read the same and 045 and 066 went unlogged that way. And
+`npm run check` lists, every time, the migrations whose row does not start
+"applied" or "live", so a pending one is said out loud instead of waiting for
+somebody to open this folder:
+
+```bash
+node scripts/check.js migrations
+```
+
+That reads the LOG. It cannot see the database; `verify.js` below does.
+
 **To check whether prod is current:**
 
 ```bash

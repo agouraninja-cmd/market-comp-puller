@@ -229,8 +229,29 @@ any of those rules, and trust its own summary for the test count. Nothing
 beyond those modules and that wiring is tested, so a green suite does not mean
 the app works.
 
-CI (`.github/workflows/ci.yml`) runs `node --check` on the entry points, the
-suite, and a bare-environment boot smoke against `/healthz` on every push. A
+The suite is about 240 files and takes over a minute, so since 2026-11-29
+there are three speeds:
+
+```bash
+npm run check          # about a second: see below
+npm run test:changed   # only the test files that have to do with what changed
+npm test               # everything; the verdict before a push
+```
+
+`npm run check` (`scripts/check.js`) compiles every JavaScript file without
+running it, checks `devlog.json` the way CI does, holds `migrations/` to
+`migrations/APPLIED.md`, and boots the server with no keys. It also lists the
+migrations that log does not show as run on production: a reminder, never a
+failure. `npm run test:changed` (`scripts/test-related.js`) picks test files
+by NAME (what a suite requires or reads, and what it is named after) and
+`--list` says why each was picked. It deliberately does not follow a module
+up through `server.js`, so it is the quick loop and never the verdict; its
+header says what it cannot see.
+
+CI (`.github/workflows/ci.yml`) compiles every JavaScript file
+(`node scripts/check.js syntax`), runs the suite, checks the devlog
+(`node scripts/check.js devlog`), and does a bare-environment boot smoke
+against `/healthz` on every push. A
 red X on GitHub Actions means fix or revert now. **No result at all is not
 green** — use the workflow's "Run workflow" button (`workflow_dispatch`) when
 webhooks are being dropped.

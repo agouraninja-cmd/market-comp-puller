@@ -8,7 +8,9 @@
     "prestart": "node --check server.js",
     "start": "node server.js",
     "desktop": "node desktop.js",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "test:changed": "node scripts/test-related.js",
+    "check": "node scripts/check.js"
   },
   "engines": {
     "node": ">=18"

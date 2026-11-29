@@ -36,7 +36,9 @@ what turning each one on changes.
 ## Test it
 
 ```bash
-npm test                                  # the whole suite, about a minute
+npm run check                             # about a second: syntax, devlog, migration log, a boot
+npm run test:changed                      # only the suites that have to do with what you changed
+npm test                                  # the whole suite, about a minute; the verdict
 node --test test/entitlements.test.js     # one suite, under two seconds
 ```
 

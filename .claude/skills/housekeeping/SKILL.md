@@ -65,10 +65,17 @@ nothing unique lives there per `shared-checkout`'s worktree-litter recipe.
 
 ### 2. Schema truth: migrations vs APPLIED.md
 
-Compare every file in `migrations/*.sql` against `migrations/APPLIED.md`.
-Any migration not listed there is either unlogged-but-applied (ask the
-owner to confirm, then log it) or genuinely unapplied (flag it — running
-it needs the owner's Supabase session). If it's been over ~2 weeks since
+```
+node scripts/check.js migrations
+```
+
+That compares every file in `migrations/*.sql` against
+`migrations/APPLIED.md` and lists the rows that do not say "applied" or
+"live" (`**NOT YET APPLIED**`, `**NOT RECORDED**`). A file with no row at
+all fails it, and fails `npm test`. Each one listed is either
+unlogged-but-applied (ask the owner to confirm, then rewrite its row) or
+genuinely unapplied (flag it — running it needs the owner's Supabase
+session). If it's been over ~2 weeks since
 APPLIED.md's last "full schema verified" date, ask the owner to re-run the
 verification query in that file and update the date.
 
@@ -78,22 +85,17 @@ Non-ASCII characters (em dashes, curly quotes, arrows, emoji) are NORMAL
 and correct in this file — do not flag them, and never "fix" them by
 escaping or stripping. The only real failure is **mojibake**: UTF-8 bytes
 that got saved as Windows-1252 and now decode as garbage. Test for the
-SPECIFIC pattern, matching CI exactly (`.github/workflows/ci.yml`), not
-"any non-ASCII":
+SPECIFIC pattern (`/Ã|â€|Â/` anywhere in an entry, or a BOM), not "any
+non-ASCII". One command runs it, the same one CI runs
+(`scripts/check.js`, which holds the pattern):
 
 ```
-node -e "
-  const fs = require('fs');
-  const raw = fs.readFileSync('devlog.json');
-  if (raw.includes('﻿')) { console.log('BOM present — re-save without one'); process.exit(1); }
-  const entries = JSON.parse(raw.toString('utf8'));
-  const bad = entries.filter(e => /Ã|â€|Â/.test(JSON.stringify(e)));
-  console.log(bad.length ? bad.length + ' entries mojibake\'d' : 'clean');
-"
+node scripts/check.js devlog
 ```
 
-CI already runs this exact check, so a red CI run is the same signal — but
-check locally too, since a bad entry can sit uncommitted. **Auto-fix** only
+A red CI run is the same signal, and so is `npm test`
+(`test/check.test.js`) — but run it here too, since a bad entry can sit
+uncommitted. **Auto-fix** only
 if genuine mojibake is found (the check above says so, not a personal
 guess): decode the corrupted run as cp1252 bytes back to UTF-8, repeating
 until stable, then write it back as plain UTF-8 (not `\uXXXX`-escaped —
@@ -106,7 +108,10 @@ Spot-check the claims in `CLAUDE.md` and `.claude/rules/*.md` most likely
 to drift, since they're the ones that already have:
 - CLAUDE.md's "Where everything else lives" table: does every file it names
   exist in `.claude/rules/`, and does each file's `paths:` list still match
-  real files (a renamed module silently stops loading its rules)?
+  real files (a renamed module silently stops loading its rules)? Since
+  2026-11-29 `test/rules-paths.test.js` fails the suite on either, so a
+  green `npm test` answers this one; what it cannot judge is whether the
+  WORDS in the table's middle column still describe the file.
 - Any "NOT yet built" / "still unbuilt" claim: does the feature exist now?
 - The tailwind-regen description: does it match what
   `.claude/hooks/regen-tailwind.js` actually does?

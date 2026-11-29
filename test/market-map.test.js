@@ -39,6 +39,13 @@ const basemapSource = () => constSource("BASEMAP_JS");
 
 // Runs the map script against one comp and returns what it touched. `seed` is
 // the localStorage the visitor arrives with.
+// setTimeout for the PAGE's script (see where the context is built).
+const pageTimeout = (fn, ms, ...args) => {
+  const timer = setTimeout(fn, ms, ...args);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return timer;
+};
+
 function runMap(seed, opts) {
   const o = opts || {};
   const store = Object.assign({}, seed);
@@ -145,7 +152,13 @@ function runMap(seed, opts) {
         o.answer || { lat: 43.61, lng: -116.20, matchedAddress: "9 Example St" }
       ) });
     },
-    console, setTimeout, clearTimeout, Promise, JSON, Math,
+    // The page's timers are unref'd so they cannot keep this file alive: the
+    // map script arms slow ones (the Nominatim fallback paces itself 1.1s
+    // apart), and with the real setTimeout the process sat for about seven
+    // seconds after its last test had passed. Nothing here waits on a page
+    // timer alone: every run resolves on the test's OWN timer below
+    // (`o.settle`), which is a real one and holds the loop open meanwhile.
+    console, setTimeout: pageTimeout, clearTimeout, Promise, JSON, Math,
     String, Object, Array, isFinite, parseFloat, Error,
   };
   if (o.noLeaflet) delete ctx.L;

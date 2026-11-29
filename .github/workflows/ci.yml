@@ -41,11 +41,15 @@ jobs:
         with:
           node-version: 24
 
-      - name: Syntax-check entry points
-        run: |
-          for f in server.js entitlements.js comp-gate.js stripe.js gen-market-seed.js market-snapshot.js desktop.js desktop-app/main.js; do
-            node --check "$f"
-          done
+      # Every JavaScript file, not a hand-kept list. Until 2026-11-29 this
+      # step named eight files out of about 400, so a syntax error in any
+      # other one was found by whichever test happened to load it, or by
+      # nothing (the scripts and the desktop app are loaded by no test).
+      # scripts/check.js compiles each file without running it and gives
+      # server.js the real `node --check` too, because that is the deploy
+      # gate. The same command runs locally: `npm run check`.
+      - name: Syntax-check every JavaScript file
+        run: node scripts/check.js syntax
 
       - name: Run test suite
         run: npm test
@@ -57,23 +61,14 @@ jobs:
       # every merge: 60 -> 182 -> 481 -> 1088 -> 2307 occurrences across five
       # merges before anyone noticed. Nothing reads devlog.json but /dev, so it
       # rots silently. This fails the build the first time instead.
+      #
+      # The check itself lives in scripts/check.js since 2026-11-29. It was a
+      # `node -e` one-liner in this file, which nobody could run before
+      # pushing; now `npm run check` runs it anywhere, and test/check.test.js
+      # runs it inside `npm test`, so this step is the second place a damaged
+      # devlog is caught, not the first.
       - name: devlog.json is valid UTF-8 JSON, with no mojibake
-        run: |
-          node -e '
-            const fs = require("fs");
-            const raw = fs.readFileSync("devlog.json");
-            if (raw.includes("﻿")) { console.error("devlog.json has a BOM — save it as UTF-8 without one."); process.exit(1); }
-            const text = raw.toString("utf8");
-            const entries = JSON.parse(text);   // throws on malformed JSON
-            const bad = entries.filter((e) => /Ã|â€|Â/.test(JSON.stringify(e)));
-            if (bad.length) {
-              console.error(`${bad.length} devlog entry(ies) contain mojibake — devlog.json was saved as Windows-1252, not UTF-8.`);
-              console.error("Re-save it as UTF-8. If you resolved a merge conflict here, your editor is the cause.");
-              for (const e of bad.slice(0, 5)) console.error(`  ${e.date}  ${String(e.title).slice(0, 60)}`);
-              process.exit(1);
-            }
-            console.log(`devlog.json OK — ${entries.length} entries, clean UTF-8.`);
-          '
+        run: node scripts/check.js devlog
 
       - name: Boot smoke test
         run: |

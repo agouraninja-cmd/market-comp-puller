@@ -9,6 +9,48 @@ paths:
 > this area's code in `server.js`. The never-break rules stay in CLAUDE.md.
 > Add new notes for this area here, not there.
 
+> **How long it takes, and the quick ways to run part of it (2026-11-29).**
+> Read this before the paragraphs below, which it amends: where they say the
+> whole run "finishes in a couple of seconds" or that the checks "can also be
+> run locally in about two seconds", that was true in 2026-08 and is not now.
+> Measured on a four-core cloud machine that day: 245 files, 4,971 tests, 70
+> seconds (79 before the three idle files below were fixed).
+> - **`npm run test:changed`** (`scripts/test-related.js`) runs only the
+>   suites that have to do with what changed: the changed test files, the
+>   suites that require a changed helper, the suites that NAME a changed file
+>   (a `require`, or a source file read to pin a rule), the suites NAMED
+>   AFTER a changed module (`owner-lookup.js` picks `owner-lookup-run.test.js`,
+>   which names no module in its text), and the same for every module that
+>   requires a changed one. `--list` prints the selection with a reason each
+>   and runs nothing; naming files (`node scripts/test-related.js bulk.js`)
+>   skips git. **It does not climb through `server.js`**, which requires
+>   nearly everything: a leaf module would otherwise select every suite that
+>   boots a server. So it can miss a route broken by a module change, and
+>   `npm test` before a push is still the verdict. The rules are tested in
+>   `test/test-related.test.js`.
+> - **`npm run check`** (`scripts/check.js`) is about a second: every
+>   JavaScript file compiles, `devlog.json` is clean, every migration has a
+>   row in `APPLIED.md`, and the server boots with no keys. CI runs its
+>   `syntax` and `devlog` steps; `test/check.test.js` runs the same rules
+>   inside `npm test`.
+> - **A file must end when its tests do.** Three suites sat idle after their
+>   last test had passed, 19 seconds between them, waiting on timers nothing
+>   was listening to: `desk-one-paint` (the page's 8-second watchdog),
+>   `market-map` (the map script's slow fallback timers) and
+>   `graceful-shutdown` (a stand-in server's 5-second answer). A page script
+>   run in a `vm` gets a `setTimeout` whose timers are `unref()`'d, and a
+>   stand-in server clears what it still owes in its `stop()`. To find the
+>   next one, compare a file's wall time with the sum of its tests'
+>   durations; a gap of seconds is a leftover timer or socket.
+> - **Not changed, and measured:** `node --test` runs three files at a time
+>   on a four-core machine. `--test-concurrency=6` took one full run from 79
+>   seconds to 53, and 8 to 49, all passing, once each. It is not the
+>   default because this suite's history is of failures that only appear
+>   under load (the boot helper's header has them), and one green run is not
+>   evidence about that. `hub-note-email-run` still takes 25 seconds: two of
+>   its subtests wait out `waitForMail`'s whole ten seconds to show that no
+>   mail came, which is the claim they exist to make.
+
 ## Setup and standing rules
 
 Nothing needs a real database or a real mail provider, only the route-level

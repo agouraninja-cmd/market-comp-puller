@@ -436,9 +436,60 @@
     return Math.pow(ratio, SIZE_ELASTICITY[propType]);
   }
 
+  // Restate an OLDER comp's $/SF up toward the subject's vintage (2026-12-01).
+  //
+  // A new building sells for more per square foot than the same building forty
+  // years on, and the search often has nothing as new as the subject to offer:
+  // a 2025 Camarillo industrial building that sold at $340/SF was valued off
+  // 1989 sales at $209-$235, a 2024 Carson building off 1970s sales, a 2025
+  // retail building off 1945-1998 ones. compWeight already counts a comp more
+  // than 15 years off the subject's year built for LESS, but like the size
+  // weight before the size restatement it still counted at its own figure, and
+  // when every comp is older a lighter weight moves nothing. This is the
+  // appraiser's age line: the comp's figure is moved to what a building of the
+  // subject's vintage would have fetched, and then weighted.
+  //
+  // Up only. A comp older than the subject counts higher, by about 1% per year
+  // of the gap (exp(0.01 x years), the gap capped at 30, so at most 35% up). A
+  // comp NEWER than the subject is left at its own figure: the older building
+  // being valued has often been renovated, and no record says so. Measured both
+  // ways, and the down half made reports worse (below).
+  //
+  // MEASURED three ways, each a different set of evidence:
+  //   - The truth test (scripts/truth-test.js), 45 sold buildings searched
+  //     twice on 2026-12-01, the reports replayed with and without this. Pass
+  //     one: closer on 12, further on 5, the rest untouched (no comp older than
+  //     the subject, or no years); mean miss 33.8% -> 33.4%, 15.3% -> 13.3% on
+  //     the 30 confirmed sales. Pass two: closer on 14, further on 5; mean
+  //     37.6% -> 36.4%, 28.2% -> 24.1% confirmed. Restating both ways (older up,
+  //     newer down) was worse on the first pass and mixed on the second, which
+  //     is why this is one-sided; the same shape at 0.8% and 1.2% a year scored
+  //     within a point of 1%.
+  //   - The accuracy lab (scripts/accuracy-lab.js) on the 980-row corpus export
+  //     of 2026-12-01, hold-one-out: median miss -0.4 points over all 271 sales
+  //     with the interval from resampling whole markets below zero (-3.8 to
+  //     -0.1), better on 60% of the 25 it moved, Office -5.8 points (-11.5 to
+  //     -0.4). On houses it moved the median the wrong way (+0.5), so houses are
+  //     left out, the size restatement's reason too.
+  //   - What did NOT carry over: the same restatement both ways looked good in
+  //     the lab and failed on the truth test. The lab's answer key holds asking
+  //     prices (corpus.md), so a lab win alone is not enough here.
+  // It is a modest gain: about a point of mean miss, more on the buildings it
+  // touches. It does nothing for the larger error, which is WHICH comps a
+  // search finds. Change the rate, the cap or the types only with both a lab
+  // run and a truth-test replay of two passes.
+  var AGE_RESTATE = { Industrial: 0.01, Office: 0.01, Retail: 0.01 };
+  var AGE_RESTATE_MAX_YEARS = 30;
+  function ageRestateFactor(compYear, subjectYear, propType) {
+    if (!Object.prototype.hasOwnProperty.call(AGE_RESTATE, propType)) return 1;
+    var s = yearOf(subjectYear), c = yearOf(compYear);
+    if (s == null || c == null || s <= c) return 1;
+    return Math.exp(AGE_RESTATE[propType] * Math.min(AGE_RESTATE_MAX_YEARS, s - c));
+  }
+
   // The whole sequence, in one place: filter to sales, read each comp's value,
-  // index it to the report date, restate it at the subject's size, weight it,
-  // take the band, and apply the subject's size. index.html wrote this out three times and the harness in
+  // index it to the report date, restate it at the subject's size and vintage,
+  // weight it, take the band, and apply the subject's size. index.html wrote this out three times and the harness in
   // backtest.js would have been a fourth. It is the composition, not the
   // leaves, that has to be shared: leaves alone still let two callers disagree
   // about the ORDER of operations, which is exactly what an accuracy harness
@@ -471,12 +522,14 @@
       .filter((x) => x.v > 0);
     if (!items.length) return null;
 
-    let sizeRestated = 0;
+    let sizeRestated = 0, ageRestated = 0;
     const rr = robustPpsfRange(items.map((x) => {
       const sizeF = perSF ? sizeRestateFactor(numericValue(x.comp.size_sqft), sizeMid, o.propertyType) : 1;
       if (sizeF !== 1) sizeRestated += 1;
+      const ageF = perSF ? ageRestateFactor(x.comp.year_built, o.subjectYear, o.propertyType) : 1;
+      if (ageF !== 1) ageRestated += 1;
       return {
-        v: x.v * trendFactor(x.comp, o.asOf, o.trendPct) * sizeF,
+        v: x.v * trendFactor(x.comp, o.asOf, o.trendPct) * sizeF * ageF,
         w: compWeight(x.comp, o.asOf, sizeMid, o.subjectYear, {
           propertyType: o.propertyType,
           radiusMiles: o.radiusMiles,
@@ -494,18 +547,21 @@
       n: items.length,
       trimmed: rr.trimmed,
       raw: items.map((x) => x.v),
-      // How many comps counted at a restated $/SF, so a caller can say so.
+      // How many comps counted at a restated $/SF, so a caller can say so:
+      // restated at the subject's size, and at its vintage.
       sizeRestated,
+      ageRestated,
     };
   }
 
   // The $/SF one sale comp COUNTS as: its reported figure, indexed to the
-  // report date and restated at the subject's size. The table shows the raw
-  // figure so the audit trail never moves; this is the one the band is taken
-  // over, for the "adj" mark that discloses the difference and for anything
-  // that compares a comp against the band. Same two factors, in the same
-  // order, as valueFromComps: this must stay a reading of it, never a second
-  // opinion.
+  // report date and restated at the subject's size and vintage. The table
+  // shows the raw figure so the audit trail never moves; this is the one the
+  // band is taken over, for the "adj" mark that discloses the difference and
+  // for anything that compares a comp against the band. Same three factors,
+  // in the same order, as valueFromComps: this must stay a reading of it,
+  // never a second opinion. `opts.subjectYear` is the year valueFromComps
+  // was handed; without it no comp is restated for age, here or there.
   function countedPsf(comp, opts) {
     const o = opts || {};
     const raw = salePsfOf(comp || {});
@@ -515,7 +571,8 @@
     const sizeMid = ((Number(isRange ? sf.min : sf) || 0) + (Number(isRange ? sf.max : sf) || 0)) / 2;
     const trend = trendFactor(comp, o.asOf, o.trendPct);
     const size = sizeRestateFactor(numericValue(comp.size_sqft), sizeMid, o.propertyType);
-    return { raw, value: raw * trend * size, trend, size };
+    const age = ageRestateFactor(comp.year_built, o.subjectYear, o.propertyType);
+    return { raw, value: raw * trend * size * age, trend, size, age };
   }
 
   // How the subject's own size sits against the sizes the comps actually cover.
@@ -1855,6 +1912,7 @@
     priceTierFactor, PRICE_TIER_RATIO,
     compWeight, trendFactor,
     sizeRestateFactor, SIZE_ELASTICITY, SIZE_RESTATE_MAX_RATIO, countedPsf,
+    ageRestateFactor, AGE_RESTATE, AGE_RESTATE_MAX_YEARS,
     valueFromComps, outlierOf, OUTLIER_PCT, subjectSizeFit, askFit,
     conditionSpread, unexplainedGain, conditionFit, CONDITION_RANK,
   };

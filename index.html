@@ -7989,20 +7989,52 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
 
   // What one sale comp counts as in the range, read from valuation.js's
   // countedPsf with the hero's own inputs: the same report date, trend,
-  // subject size and type valueFromComps is handed, so the "adj" mark, the
-  // outlier chip and the range can never be three readings of one comp.
+  // subject size, year built and type valueFromComps is handed, so the "adj"
+  // mark, the outlier chip and the range can never be three readings of one
+  // comp.
   function countedPsfOf(comp, meta, parsed) {
     return countedPsf(comp, {
       asOf: asOfOf(meta), trendPct: trendPctOf(parsed),
-      subjectSF: subjectSizeForMatch(parsed), propertyType: meta && meta.type,
+      subjectSF: subjectSizeForMatch(parsed), subjectYear: subjectYearForMatch(parsed),
+      propertyType: meta && meta.type,
     });
   }
 
-  // Disclosure for the two adjustments. The table deliberately shows each
+  // What Likely's per-SF figure is called, on screen and on the Excel sheet,
+  // read off the hero's band. The table's footer prints the plain median of
+  // the $/SF column as "Median of N sale comps", so once the band is taken
+  // over restated figures it needs a name of its own: "median at your size"
+  // where the size restatement ran (with or without the age one), "adjusted
+  // median" where only older comps were raised for age.
+  function restatedMedianLabel(band, excel) {
+    if (!band || !band.restated) return excel ? "Comp median $/SF" : "comp median";
+    if (band.sized) return excel ? "Median $/SF at your size" : "median at your size";
+    return excel ? "Adjusted median $/SF" : "adjusted median";
+  }
+
+  // The legend's name for the adj mark, from the adjustments this report
+  // made, in the order the math applies them: "time-adjusted", "time- and
+  // size-adjusted", "time-, size- and age-adjusted".
+  function adjustedWords(kinds) {
+    const k = kinds.filter(Boolean);
+    if (!k.length) return "adjusted";
+    if (k.length === 1) return k[0] + "-adjusted";
+    return k.slice(0, -1).map((x) => x + "-").join(", ") + " and " + k[k.length - 1] + "-adjusted";
+  }
+
+  // Where a counted figure stands, for the scatter's note: "at your
+  // building's size", "at your building's age", or both.
+  function countedAtPhrase(band) {
+    const sized = !!(band && band.sized), aged = !!(band && band.aged);
+    return "at your building's " + (sized && aged ? "size and age" : aged ? "age" : "size");
+  }
+
+  // Disclosure for the three adjustments. The table deliberately shows each
   // comp's RAW reported $/SF so the audit trail never moves, but the valuation
   // uses the adjusted figure: indexed to the report date at the market's
-  // trend, and (commercial buildings, since 2026-11-15) restated at the
-  // subject's size. That means the number on screen and the number in the
+  // trend, and (commercial buildings) restated at the subject's size (since
+  // 2026-11-15) and, for a comp older than the subject, toward its vintage
+  // (since 2026-12-01). That means the number on screen and the number in the
   // math can differ with nothing saying so. Where they do, the cell wears an
   // "adj" mark carrying both figures and the reason. Sales only: leases are
   // never adjusted.
@@ -8015,20 +8047,27 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     // that bar on its own, so the sentence names only what moved the figure.
     const timed = isFinite(k.trend) && Math.abs(k.trend - 1) >= 0.005;
     const sized = isFinite(k.size) && Math.abs(k.size - 1) >= 0.005;
-    if (!timed && !sized) return "";
+    const aged = isFinite(k.age) && Math.abs(k.age - 1) >= 0.005;
+    if (!timed && !sized && !aged) return "";
     const pct = Number(parsed && parsed.annual_price_trend_pct);
     const psf = (v) => formatUsd(v, { maximumFractionDigits: 0 }) + "/SF";
-    const trendPart = `indexed to the report date at the market's ${pct > 0 ? "+" : ""}${pct}%/yr trend`;
-    const sf = Math.round(subjectSizeForMatch(parsed)).toLocaleString();
-    const csf = numericValue(comp.size_sqft);
-    const sizePart = `restated at your ${sf} SF (this one is ${csf > subjectSizeForMatch(parsed) ? "larger" : "smaller"}, `
-      + `and larger buildings sell for less per SF)`;
-    if (timed && !sized) {
+    if (timed && !sized && !aged) {
       return `Counts as ${psf(k.value)} in the valuation: indexed from ${psf(k.raw)} to the report date `
         + `at the market's ${pct > 0 ? "+" : ""}${pct}%/yr trend.`;
     }
-    return `Counts as ${psf(k.value)} in the valuation, not ${psf(k.raw)}: `
-      + (timed ? trendPart + ", then " : "") + sizePart + ".";
+    const parts = [];
+    if (timed) parts.push(`indexed to the report date at the market's ${pct > 0 ? "+" : ""}${pct}%/yr trend`);
+    if (sized) {
+      const sf = Math.round(subjectSizeForMatch(parsed)).toLocaleString();
+      const csf = numericValue(comp.size_sqft);
+      parts.push(`restated at your ${sf} SF (this one is ${csf > subjectSizeForMatch(parsed) ? "larger" : "smaller"}, `
+        + `and larger buildings sell for less per SF)`);
+    }
+    if (aged) {
+      parts.push(`raised for age (built in ${yearOf(comp.year_built)}, your building in ${subjectYearForMatch(parsed)}, `
+        + `and newer buildings sell for more per SF)`);
+    }
+    return `Counts as ${psf(k.value)} in the valuation, not ${psf(k.raw)}: ` + parts.join(", then ") + ".";
   }
 
   // Word mark on a Size or $/SF cell. † ‡ § read as gray glitches (and §
@@ -8218,7 +8257,7 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     document.getElementById("ownerScatterHi").textContent = fmt(hi);
     document.getElementById("ownerScatterNote").textContent =
       `Each gray tick is one of the ${vals.length} ${o.compNoun || "sale comps"} at `
-      + (o.counted ? `the ${o.unitPhrase} it counts as at your building's size (adj in the table). ` : `its own ${o.unitPhrase}. `)
+      + (o.counted ? `the ${o.unitPhrase} it counts as ${o.countedAt || "at your building's size"} (adj in the table). ` : `its own ${o.unitPhrase}. `)
       + (o.ownLed
         ? "The shaded span is the range above and the red mark is Likely. The estimate "
           + (o.ownLeads ? "leans on" : "also weighs") + " what this property itself sold for, so it can sit to one side of the comps."
@@ -8506,10 +8545,14 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
       ...weightOpts(meta, parsed),
     });
     // `restated` rides along for the scatter and the outlier chip: when the
-    // band was taken over size-restated figures, both compare a comp's COUNTED
-    // $/SF against it instead of its displayed one (see renderCompScatter).
+    // band was taken over restated figures (at the subject's size, or an older
+    // comp raised toward its vintage), both compare a comp's COUNTED $/SF
+    // against it instead of its displayed one (see renderCompScatter).
+    // `sized` / `aged` say which, for the words.
     const psfBand = val
-      ? { low: val.psfLow, mid: val.psfMid, high: val.psfHigh, trimmed: val.trimmed, restated: val.sizeRestated > 0 }
+      ? { low: val.psfLow, mid: val.psfMid, high: val.psfHigh, trimmed: val.trimmed,
+          restated: val.sizeRestated > 0 || val.ageRestated > 0,
+          sized: val.sizeRestated > 0, aged: val.ageRestated > 0 }
       : null;
     currentPsfBand = psfBand;
     // The trust line is in two halves, and the split is the point.
@@ -8532,18 +8575,28 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     // One quiet sentence disclosing the math, shared by both sales bases.
     const trendPct = parsed ? parsed.annual_price_trend_pct : null;
     // val.sizeRestated counts the comps valueFromComps restated at the
-    // subject's size (commercial buildings with a known size), so the sentence
-    // appears exactly when the math did it.
+    // subject's size (commercial buildings with a known size), and
+    // val.ageRestated the older comps it raised toward the subject's vintage
+    // (commercial buildings with both years known), so each clause appears
+    // exactly when the math did it.
     const sizeRestated = !!(val && val.sizeRestated > 0);
+    const ageRestated = !!(val && val.ageRestated > 0);
+    const adjClauses = [];
+    if (Number.isFinite(trendPct)) {
+      adjClauses.push(`prices are indexed to the report date at the market's ${trendPct > 0 ? "+" : ""}${trendPct}%/yr trend`);
+    }
+    if (sizeRestated) {
+      adjClauses.push(`${adjClauses.length ? "" : "each comp's $/SF is "}restated at your building's size, `
+        + `because larger buildings sell for less per SF`);
+    }
+    if (ageRestated) {
+      adjClauses.push(`a comp older than your building is raised toward its year built, `
+        + `because newer buildings sell for more per SF`);
+    }
     const weighNote = "Recent, similar-size, similar-vintage, nearby, same-price-tier, well-sourced comps count more"
-      + (Number.isFinite(trendPct)
-        ? `; prices are indexed to the report date at the market's ${trendPct > 0 ? "+" : ""}${trendPct}%/yr trend`
-          + (sizeRestated ? "" : ` (adj in the table shows each indexed figure).`)
-        : (sizeRestated ? "" : "."))
-      + (sizeRestated
-        ? `${Number.isFinite(trendPct) ? ", and" : "; each comp's $/SF is"} restated at your building's size, `
-          + `because larger buildings sell for less per SF (adj in the table shows each adjusted figure).`
-        : "");
+      + (adjClauses.length ? "; " + adjClauses.join(", and ") : "")
+      + (sizeRestated || ageRestated ? " (adj in the table shows each adjusted figure)."
+        : adjClauses.length ? " (adj in the table shows each indexed figure)." : ".");
     // Honest-uncertainty notes. Name the comps of a wholly different size
     // class (down-weighted, never hidden), and say plainly when only 2-3
     // comps back the range - below 4 there is no outlier trim, so the band
@@ -9170,11 +9223,11 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
       } else {
       setPpsf("ownerLowPpsf", "at " + ppsf0(rr.low) + "/SF");
       // "comp median" is what the table's own footer prints (the plain median
-      // of the $/SF column). Once the comps are restated at the subject's size
-      // this figure is no longer that one, and two "medians" eight percent
-      // apart on one report would have nothing saying which to believe.
-      setPpsf("ownerMidPpsf", "at " + ppsf0(rr.mid) + "/SF · "
-        + (psfBand && psfBand.restated ? "median at your size" : "comp median"));
+      // of the $/SF column). Once the comps are restated (at the subject's
+      // size, or raised for age) this figure is no longer that one, and two
+      // "medians" eight percent apart on one report would have nothing saying
+      // which to believe.
+      setPpsf("ownerMidPpsf", "at " + ppsf0(rr.mid) + "/SF · " + restatedMedianLabel(psfBand));
       setPpsf("ownerHighPpsf", "at " + ppsf0(rr.high) + "/SF");
       }
       const srcPhrase = sizeSource === "public_record" ? "from public records"
@@ -9246,7 +9299,8 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
       // of the line whenever every comp is bigger (or smaller) than the subject.
       const restatedTicks = psfBand && psfBand.restated
         ? saleComps.map((x) => (countedPsf(x.comp, {
-          asOf: asOfOf(meta), trendPct: trendPctOf(parsed), subjectSF: sizeR, propertyType: meta.type,
+          asOf: asOfOf(meta), trendPct: trendPctOf(parsed), subjectSF: sizeR,
+          subjectYear: subjectYearForMatch(parsed), propertyType: meta.type,
         }) || {}).value).filter((v) => v > 0)
         : null;
       // When the building's own sale is weighed, the tint and the red mark
@@ -9260,7 +9314,7 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
         ? { low: own.low / sfMid, mid: own.mid / sfMid, high: own.high / sfMid, trimmed: rr.trimmed }
         : rr;
       renderCompScatter(restatedTicks || ppsfs, scatBand, {
-        fmt: (v) => ppsf0(v) + "/SF", unitPhrase: "$/SF", counted: !!restatedTicks,
+        fmt: (v) => ppsf0(v) + "/SF", unitPhrase: "$/SF", counted: !!restatedTicks, countedAt: countedAtPhrase(psfBand),
         ownLed: led && sfMid > 0, ownLeads: ownSaleLeads(own), includeBand: led && sfMid > 0,
       });
 
@@ -23225,7 +23279,8 @@ async function renderMyDesk() {
         ? null : countedPsfOf(c, currentMeta, currentParsed))).filter(Boolean);
       const timed = ks.some((k) => Math.abs(k.trend - 1) >= 0.005);
       const sized = ks.some((k) => Math.abs(k.size - 1) >= 0.005);
-      present.push(["adj", (timed && sized ? "time- and size-adjusted" : sized ? "size-adjusted" : "time-adjusted")
+      const aged = ks.some((k) => Math.abs((k.age == null ? 1 : k.age) - 1) >= 0.005);
+      present.push(["adj", adjustedWords([timed && "time", sized && "size", aged && "age"])
         + " figure the valuation uses"]);
     }
     el.innerHTML = "";
@@ -24726,7 +24781,7 @@ async function renderMyDesk() {
             // row is left out rather than written blank. Every other report
             // writes it as it always did.
             ...(currentOwnSale && currentOwnSale.anchored && !currentOwnSale.comp ? [] : [
-            [currentPsfBand && currentPsfBand.restated ? "Median $/SF at your size" : "Comp median $/SF", xlsxMoney(lastValuation.median_psf)],
+            [restatedMedianLabel(currentPsfBand, true), xlsxMoney(lastValuation.median_psf)],
             ]),
           ]),
         ] : []),

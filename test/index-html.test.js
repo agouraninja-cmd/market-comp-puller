@@ -4186,11 +4186,11 @@ test("the adj mark carries the figure a comp counts as, and names what moved it"
   const V = require("../valuation.js");
   const asOf = Date.parse("2026-11-10T18:00:00Z");
   const usd = (v) => "$" + Math.round(v).toLocaleString("en-US");
-  const noteFor = (type, trend, subjSF) => new Function(
-    "countedPsf", "asOfOf", "trendPctOf", "subjectSizeForMatch", "numericValue", "formatUsd",
+  const noteFor = (type, trend, subjSF, subjYear) => new Function(
+    "countedPsf", "asOfOf", "trendPctOf", "subjectSizeForMatch", "subjectYearForMatch", "yearOf", "numericValue", "formatUsd",
     liftFn("  function countedPsfOf(comp, meta, parsed) {") + liftFn("  function indexedPsfNote(comp, meta, parsed) {")
     + "return (comp) => indexedPsfNote(comp, { type: " + JSON.stringify(type) + " }, { annual_price_trend_pct: " + JSON.stringify(trend) + " });")(
-    V.countedPsf, () => asOf, () => trend, () => subjSF, V.numericValue, usd);
+    V.countedPsf, () => asOf, () => trend, () => subjSF, () => (subjYear == null ? null : subjYear), V.yearOf, V.numericValue, usd);
   const big = { transaction: "Sale", date: "Oct 2026", size_sqft: "80,000", price_per_sqft: "$100", source_type: "public_record" };
   const old = { transaction: "Sale", date: "Nov 2024", size_sqft: "20,000", price_per_sqft: "$100", source_type: "public_record" };
 
@@ -4217,20 +4217,53 @@ test("the adj mark carries the figure a comp counts as, and names what moved it"
   // The figure on the mark is the figure the range was taken over.
   const hero = V.valueFromComps([big], { subjectSF: 20000, asOf, trendPct: null, propertyType: "Industrial" });
   assert.equal(usd(hero.psfMid), "$132");
+
+  // Age (2026-12-01): a comp older than the subject is raised toward its
+  // vintage, about 1% a year of the gap. Same size, no trend: age alone.
+  const built1990 = { transaction: "Sale", date: "Oct 2026", size_sqft: "20,000", price_per_sqft: "$100", year_built: "1990", source_type: "public_record" };
+  assert.equal(noteFor("Industrial", null, 20000, 2020)(built1990),
+    "Counts as $135/SF in the valuation, not $100/SF: raised for age (built in 1990, your building in 2020, "
+    + "and newer buildings sell for more per SF).");
+  // A comp as new as the subject or newer is never moved, and nor is one with no year.
+  assert.equal(noteFor("Industrial", null, 20000, 1990)(Object.assign({}, built1990, { year_built: "2015" })), "");
+  assert.equal(noteFor("Industrial", null, 20000, 2020)(Object.assign({}, built1990, { year_built: "" })), "");
+  assert.equal(noteFor("Industrial", null, 20000, null)(built1990), "");
+  // Houses are not restated for age.
+  assert.equal(noteFor("Residential", null, 20000, 2020)(built1990), "");
+  // All three, in the order the math applies them.
+  const all = noteFor("Industrial", 5, 20000, 2020)(Object.assign({}, old, { size_sqft: "80,000", year_built: "1990" }));
+  assert.match(all, /: indexed to the report date at the market's \+5%\/yr trend, then restated at your 20,000 SF \(this one is larger, [^)]*\), then raised for age \(built in 1990, your building in 2020, /);
+  // And the aged figure is the one the range is taken over.
+  const agedHero = V.valueFromComps([built1990], { subjectSF: 20000, subjectYear: 2020, asOf, trendPct: null, propertyType: "Industrial" });
+  assert.equal(usd(agedHero.psfMid), "$135");
 });
 
-test("the mechanics sentence and the legend say size-adjusted only when the math restated a comp", () => {
+test("the mechanics sentence and the legend name exactly the adjustments the math made", () => {
   assert.match(html, /const sizeRestated = !!\(val && val\.sizeRestated > 0\);/);
-  assert.match(html, /restated at your building's size, `\s*\+ `because larger buildings sell for less per SF \(adj in the table shows each adjusted figure\)\./);
-  assert.match(html, /timed && sized \? "time- and size-adjusted" : sized \? "size-adjusted" : "time-adjusted"/);
+  assert.match(html, /const ageRestated = !!\(val && val\.ageRestated > 0\);/);
+  assert.match(html, /restated at your building's size, `\s*\+ `because larger buildings sell for less per SF`/);
+  assert.match(html, /a comp older than your building is raised toward its year built, `\s*\+ `because newer buildings sell for more per SF`/);
+  assert.match(html, /\(sizeRestated \|\| ageRestated \? " \(adj in the table shows each adjusted figure\)\."/);
+  // The legend's words, run.
+  const words = new Function(liftFn("  function adjustedWords(kinds) {") + "return adjustedWords;")();
+  assert.equal(words(["time", false, false]), "time-adjusted");
+  assert.equal(words([false, "size", false]), "size-adjusted");
+  assert.equal(words([false, false, "age"]), "age-adjusted");
+  assert.equal(words(["time", "size", false]), "time- and size-adjusted");
+  assert.equal(words(["time", "size", "age"]), "time-, size- and age-adjusted");
+  assert.match(html, /adjustedWords\(\[timed && "time", sized && "size", aged && "age"\]\)/);
 });
 
 test("under a size-restated band the ticks and the outlier chip both read the counted figure", () => {
   // Raw ticks under a restated band put the whole tint past the last comp on
   // the sample report (74,000 SF subject, every comp larger). The scatter and
   // the chip are a pair, so they switch together, off one flag.
-  assert.match(html, /trimmed: val\.trimmed, restated: val\.sizeRestated > 0 \}/);
+  assert.match(html, /trimmed: val\.trimmed,\s*restated: val\.sizeRestated > 0 \|\| val\.ageRestated > 0,\s*sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0 \}/);
   assert.match(html, /const restatedTicks = psfBand && psfBand\.restated\s*\? saleComps\.map\(\(x\) => \(countedPsf\(x\.comp, \{/);
+  // The ticks are counted with the year valueFromComps was handed, or an
+  // aged band would sit over unaged ticks.
+  assert.match(html, /subjectSF: sizeR,\s*subjectYear: subjectYearForMatch\(parsed\), propertyType: meta\.type,/);
+  assert.match(html, /function countedPsfOf\(comp, meta, parsed\) \{\s*return countedPsf\(comp, \{[^}]*subjectYear: subjectYearForMatch\(parsed\)/);
   assert.match(html, /renderCompScatter\(restatedTicks \|\| ppsfs, scatBand, \{[^}]*counted: !!restatedTicks,/);
   // Without the building's own sale the band is the comps' own (rr); with it,
   // the estimate's own range per square foot, so the mark still reads Likely.
@@ -4257,14 +4290,31 @@ test("under a size-restated band the ticks and the outlier chip both read the co
   assert.ok(parseFloat(tint.style.left) === 0 && parseFloat(tint.style.width) < 100, "the band starts at the axis and ends inside it");
   run([105, 110, 115, 122], band, { fmt: (v) => "$" + v + "/SF", unitPhrase: "$/SF" });
   assert.match(nodes.ownerScatterNote.textContent, /at its own \$\/SF\. /);
+  // Raised for age, the note says where the ticks stand.
+  run([119, 119, 127, 131], band, { fmt: (v) => "$" + v + "/SF", unitPhrase: "$/SF", counted: true, countedAt: "at your building's age" });
+  assert.match(nodes.ownerScatterNote.textContent, /at the \$\/SF it counts as at your building's age \(adj in the table\)\. /);
+  const at = new Function(liftFn("  function countedAtPhrase(band) {") + "return countedAtPhrase;")();
+  assert.equal(at({ sized: true, aged: false }), "at your building's size");
+  assert.equal(at({ sized: false, aged: true }), "at your building's age");
+  assert.equal(at({ sized: true, aged: true }), "at your building's size and age");
+  assert.match(html, /counted: !!restatedTicks, countedAt: countedAtPhrase\(psfBand\),/);
 });
 
 test("a restated Likely is labelled as the median at your size, on screen and in the Excel sheet", () => {
   // The table footer prints the plain median of the $/SF column as "Median of
   // N sale comps". Calling the restated figure "comp median" too put two
   // medians 8% apart on the sample report.
-  assert.match(html, /\(psfBand && psfBand\.restated \? "median at your size" : "comp median"\)/);
-  assert.match(html, /\[currentPsfBand && currentPsfBand\.restated \? "Median \$\/SF at your size" : "Comp median \$\/SF", xlsxMoney\(lastValuation\.median_psf\)\]/);
+  const label = new Function(liftFn("  function restatedMedianLabel(band, excel) {") + "return restatedMedianLabel;")();
+  assert.equal(label(null), "comp median");
+  assert.equal(label({ restated: false }), "comp median");
+  assert.equal(label({ restated: true, sized: true, aged: true }), "median at your size");
+  assert.equal(label({ restated: true, sized: true, aged: false }), "median at your size");
+  assert.equal(label({ restated: true, sized: false, aged: true }), "adjusted median");
+  assert.equal(label({ restated: false }, true), "Comp median $/SF");
+  assert.equal(label({ restated: true, sized: true }, true), "Median $/SF at your size");
+  assert.equal(label({ restated: true, sized: false, aged: true }, true), "Adjusted median $/SF");
+  assert.match(html, /setPpsf\("ownerMidPpsf", "at " \+ ppsf0\(rr\.mid\) \+ "\/SF · " \+ restatedMedianLabel\(psfBand\)\);/);
+  assert.match(html, /\[restatedMedianLabel\(currentPsfBand, true\), xlsxMoney\(lastValuation\.median_psf\)\]/);
   // The portfolio snapshot posted to the server keeps exactly its four fields.
   // Since 2026-11-27 the three dollar figures are the blend with the
   // building's own sale when one was weighed (`led`), else the comps' own;

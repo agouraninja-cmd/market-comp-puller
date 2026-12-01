@@ -153,6 +153,9 @@ const SRC = {
   floor: "return Math.max(0.15, w);",
   tiers: "listing: 0.85, news: 0.7, estimate: 0.5",
   elasticity: "var SIZE_ELASTICITY = { Industrial: -0.2, Office: -0.2, Retail: -0.2 };",
+  ageRestate: "var AGE_RESTATE = { Industrial: 0.01, Office: 0.01, Retail: 0.01 };",
+  ageUpOnly: "if (s == null || c == null || s <= c) return 1;",
+  ageGap: "return Math.exp(AGE_RESTATE[propType] * Math.min(AGE_RESTATE_MAX_YEARS, s - c));",
 };
 
 // ---- the leaves variants are built from -----------------------------------
@@ -268,7 +271,27 @@ add({ name: "size: no penalty", group: "size", patches: [[SRC.size, ""]] });
   opts: (opts, ctx) => Object.assign({}, opts, { trendPct: peerTrendPct(ctx.peers, lam, cap) }),
 }));
 
-add({ name: "vintage weighting OFF (year built)", group: "vintage", both: withoutVintage });
+// Blanks both years, so since 2026-12-01 it takes out the age restatement too.
+add({ name: "vintage OFF (year built: weighting and age restatement)", group: "vintage", both: withoutVintage });
+
+// The age restatement (valuation.js, 2026-12-01): older commercial comps
+// raised toward the subject's vintage, about 1% a year, capped at 30 years.
+add({ name: "age restatement OFF (as before 2026-12-01)", group: "age", patches: [[SRC.ageRestate, "var AGE_RESTATE = {};"]] });
+[0.008, 0.012].forEach((g) => add({
+  name: "age restatement at " + g + "/yr (now 0.01)", group: "age",
+  patches: [[SRC.ageRestate, "var AGE_RESTATE = { Industrial: " + g + ", Office: " + g + ", Retail: " + g + " };"]],
+}));
+add({
+  name: "age restatement both ways (newer comps lowered too)", group: "age",
+  patches: [
+    [SRC.ageUpOnly, "if (s == null || c == null || s === c) return 1;"],
+    [SRC.ageGap, "return Math.exp(AGE_RESTATE[propType] * Math.max(-AGE_RESTATE_MAX_YEARS, Math.min(AGE_RESTATE_MAX_YEARS, s - c)));"],
+  ],
+});
+add({
+  name: "age restatement for houses too", group: "age",
+  patches: [[SRC.ageRestate, "var AGE_RESTATE = { Industrial: 0.01, Office: 0.01, Retail: 0.01, Residential: 0.01 };"]],
+});
 
 [[0.25, 0.75], [0.2, 0.8], [0.1, 0.9]].forEach(([lo, hi]) => add({
   name: "band " + lo * 100 + "th-" + hi * 100 + "th pct (now 15-85)", group: "band",

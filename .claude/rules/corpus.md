@@ -329,6 +329,17 @@ paths:
     2026-11-17), which was the owner's call from one report and has never
     been measured: it leaves three comps wherever the wider search finds
     nothing.
+  - **First run on a real export with map points (2026-12-01; 980 rows, 847
+    located, 271 sales scored, 72 commercial).** Nothing in the standard set
+    cleared the noise. The size-class cut on the pool made Industrial worse
+    (+7.4 points) and Office worse (+2.0, interval +0.4 to +7.7), which
+    backs `refitBlended` leaving saved deals uncut; whether the SEARCH's own
+    size cut should go too is not settled (the truth test said restoring its
+    set-asides made reports worse). "Peers inside the blend's circle" was
+    -2.2 (-3.7 to +0.9) and the within-bucket size elasticity read -0.16
+    Industrial, -0.30 Office, -0.47 Retail; per-type elasticities did not
+    beat -0.2 for all three. The age restatement (group `age`) is the one
+    change that cleared it: TODAY is now 16.8% (Office 15.8%) with it on.
   - **Distance needs an export from 2026-11-16 on.** `/api/comp-corpus` now
     ends with `lat`, `lng` (appended, so no earlier column moves; both are in
     migration 001, so naming them cannot 400 the read into the file-only
@@ -369,6 +380,37 @@ paths:
     so compare two settings only on the same buildings run at least twice.
     More comps did not help (two lanes, or two whole searches averaged), and
     neither did dropping unsold listings or duplicate rows.
+  - **Re-run twice on 2026-12-01, with the reports kept** (`--raw`), and the
+    noise is the first thing to know. Same code, same 45 buildings: median
+    miss 24.2% on the first pass and 34.0% on the second (15.3% and 28.2% on
+    the 30 confirmed). Each building moved a median 4.8% between the passes,
+    but enough of them sit in the 20-35% band that the median of 45 jumps ten
+    points. **Read a change on the same buildings, pair by pair, over two
+    passes** (closer / further, and the capped mean), never on one median.
+    The first pass ran Gemini's prepaid credit out (402s, every search on the
+    site failed until it was topped up); `/api/stats`' `upstream.billing`
+    says so. Replayed with and without each idea (all free, on the kept
+    reports):
+    - **Age restatement, older comps up only**: closer on 12 and 14, further
+      on 5 and 5; shipped (report-and-valuation.md, flow 3k). Both ways it was
+      worse on the first pass. A FLAT uplift the same size was worse on both,
+      so the gain is not just the low bias corrected.
+    - **The search's size cut put back** (`set_aside` reason `size`): further
+      on 15 of 21 moved and 10 of 18. Left as it is, though the corpus lab
+      leans the other way for saved deals (below).
+    - **The radius blend a member's report gets** (saved deals within 10
+      miles, refitted, the target's own rows excluded): mean miss 33.8% ->
+      37.6% and 37.6% -> 39.7%, closer on 18 and 13, further on 18 and 20.
+      The truth test skips the blend (internal caller), so a member's report
+      may be LESS accurate than this score; the corpus holds asking prices
+      under sale dates, which is the likely cause. Not acted on: worth its own
+      look before anything changes.
+    - **The true size in place of the looked-up one**: no better. Where the
+      two differ the answer key is usually the doubt (a six-building park's
+      price, a size the set itself calls doubtful), not the lookup.
+    The worst misses on both passes are consistent and mostly about the
+    answer key or the comps: unverified rows, caveated rows, and expensive
+    newer buildings in Ventura County valued off cheaper, older comps.
   - **The answer key carries its own audit** (`scripts/truth-set.json`,
     `check` on every row; all 47 were checked against the web on
     2026-11-27): 30 `confirmed`, 15 `unverified` (the price is only what our

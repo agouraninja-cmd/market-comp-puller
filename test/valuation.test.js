@@ -962,6 +962,68 @@ test("countedPsf is the figure valueFromComps took the band over", () => {
   assert.equal(V.countedPsf(null, opts), null);
 });
 
+// --- Age restatement (2026-12-01) --------------------------------------------
+// An older commercial comp is raised toward the subject's vintage, about 1% a
+// year of the gap, capped at 30 years; never lowered. Measured in valuation.js.
+
+test("ageRestateFactor raises an older commercial comp about 1% a year, capped at 30 years", () => {
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, a + " vs " + b);
+  near(V.ageRestateFactor(1990, 2020, "Industrial"), Math.exp(0.3));
+  near(V.ageRestateFactor("2010", "2020", "Office"), Math.exp(0.1));
+  near(V.ageRestateFactor(1950, 2025, "Retail"), Math.exp(0.3), "a 75-year gap counts as 30");
+  near(V.ageRestateFactor(1995, 2025, "Retail"), V.ageRestateFactor(1900, 2025, "Retail"));
+  assert.ok(V.ageRestateFactor(1990, 2020, "Industrial") < 1.35);
+});
+
+test("ageRestateFactor never lowers a comp, and is neutral off its types or without both years", () => {
+  assert.equal(V.ageRestateFactor(2020, 1990, "Industrial"), 1, "a newer comp is left alone");
+  assert.equal(V.ageRestateFactor(2020, 2020, "Industrial"), 1);
+  for (const t of ["Residential", "Multifamily", "Land", "", undefined, null, "Warehouse", "toString", "__proto__"]) {
+    assert.equal(V.ageRestateFactor(1990, 2020, t), 1, String(t));
+  }
+  for (const [c, s] of [[null, 2020], [1990, null], ["", 2020], ["c. 1990", 2020], [1990, "built 2020"], [42, 2020], [1990, 99999]]) {
+    assert.equal(V.ageRestateFactor(c, s, "Industrial"), 1, JSON.stringify([c, s]));
+  }
+  assert.deepEqual(Object.keys(V.AGE_RESTATE).sort(), ["Industrial", "Office", "Retail"]);
+  assert.equal(V.AGE_RESTATE_MAX_YEARS, 30);
+});
+
+test("valueFromComps raises older comps toward the subject's vintage before taking the band", () => {
+  // Same date, tier, size and vintage gap, so every weight is equal and only
+  // the age restatement can move the figure.
+  const comps = [80, 100, 120].map((p) => comp({ price_per_sqft: String(p), size_sqft: "10000", year_built: "1995" }));
+  const f = Math.exp(0.01 * 10);
+  const v = V.valueFromComps(comps, { subjectSF: 10000, subjectYear: 2005, asOf: AS_OF, trendPct: null, propertyType: "Office" });
+  assert.ok(Math.abs(v.psfMid - 100 * f) < 1e-9);
+  assert.equal(v.ageRestated, 3);
+  assert.equal(v.sizeRestated, 0);
+  assert.deepEqual(v.raw, [80, 100, 120], "raw stays what the table shows");
+
+  // No subject year, a house, an older subject, a per-unit basis: untouched.
+  for (const opts of [
+    { propertyType: "Office" },
+    { propertyType: "Residential", subjectYear: 2005 },
+    { propertyType: "Office", subjectYear: 1980 },
+    { propertyType: "Office", subjectYear: 2005, readValue: (c) => V.numericValue(c.price_per_sqft) },
+  ]) {
+    const w = V.valueFromComps(comps, Object.assign({ subjectSF: 10000, asOf: AS_OF, trendPct: null }, opts));
+    assert.equal(w.psfMid, 100, JSON.stringify(Object.keys(opts)));
+    assert.equal(w.ageRestated, 0);
+  }
+});
+
+test("countedPsf carries the age factor, so the adj mark is the figure the band was taken over", () => {
+  const c = comp({ price_per_sqft: "100", size_sqft: "40000", date: "2024-07-01", year_built: "1985" });
+  const opts = { subjectSF: 10000, subjectYear: 2020, asOf: AS_OF, trendPct: 6, propertyType: "Industrial" };
+  const k = V.countedPsf(c, opts);
+  const v = V.valueFromComps([c], opts);
+  assert.ok(Math.abs(k.value - v.psfMid) < 1e-9);
+  assert.ok(Math.abs(k.value - 100 * k.trend * k.size * k.age) < 1e-9);
+  assert.ok(Math.abs(k.age - Math.exp(0.3)) < 1e-12);
+  // Without the subject's year there is no age factor.
+  assert.equal(V.countedPsf(c, Object.assign({}, opts, { subjectYear: null })).age, 1);
+});
+
 // --- Net lease (2026-11-23) --------------------------------------------------
 // A single-tenant net-leased property is valued on its comps' cap rates, not
 // their $/SF. These are the rules the report page, the prompt and the comp fit

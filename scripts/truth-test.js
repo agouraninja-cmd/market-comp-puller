@@ -8,6 +8,9 @@
 //   node scripts/truth-test.js --compare a.json b.json     # two saved runs
 //   node scripts/truth-test.js --label x --raw dir --cached  # free: the cache
 //   node scripts/truth-test.js --label x --replay dir      # free: saved reports
+//   node scripts/truth-test.js --label v --experiment comparability --raw dir
+//                                    # a prompt experiment (server.js
+//                                    # PROMPT_EXPERIMENTS), never cached
 //
 // This is the only instrument here that measures the WHOLE product: the
 // search finding comps and the math valuing them. backtest.js (the /admin
@@ -327,6 +330,9 @@ async function runOne(target, flags) {
   try {
     const body = { address: target.address, type: target.type, months: flags.months, maxComps: 12 };
     if (!flags.cached) body.fresh = true;
+    // A named prompt experiment (server.js PROMPT_EXPERIMENTS): the server
+    // honours it for this internal caller only, and never caches its report.
+    if (flags.experiment) body.experiment = flags.experiment;
     const r = await post(body);
     const seconds = (Date.now() - started) / 1000;
     let report;
@@ -363,6 +369,7 @@ async function main(argv) {
     else if (a === "--raw") flags.raw = argv[++i];
     else if (a === "--replay") flags.replay = argv[++i];
     else if (a === "--cached") flags.cached = true;
+    else if (a === "--experiment") flags.experiment = argv[++i];
     else if (a === "--all") flags.all = true;
     else if (a === "--compare") flags.compare = true;
     else files.push(a);

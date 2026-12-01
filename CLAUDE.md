@@ -472,6 +472,7 @@ so they are trusted config and are never set in production.
 | `SEARCH_TIME_BUDGET_SECONDS` | 60 | the ceiling a search's optional wider leg must fit inside: it is not started if it would run past it, and is stopped there if it does; the report's own call is never cut; `0` or `off` removes the ceiling | search-pipeline.md |
 | `PARALLEL_SEARCH` | off | two concurrent search lanes; measured twice (2026-07-30, and live on sold buildings 2026-11-27) and not worth it: no accuracy for twice the spend, and it tripped the search account's spend-rate limit | search-pipeline.md |
 | `CORPUS_RADIUS`, `CORPUS_METRO`, `CORPUS_LISTED`, `ARCHIVE_FIRST` | on | `off` rolls back the radius blend, metro retrieval, on-market listings, archive-first | corpus.md |
+| `CORPUS_RADIUS_THIN` | on | saved sales join an industrial, office or retail report only when its search found fewer than 4 priced sales (measured on the truth test); `off` blends every report, as before | corpus.md |
 | `LEAD_METRO` | on | broker lead coverage matches across metro groups | vault.md |
 | `BOV_AUTOMATION` | on | a stored BOV request starts the BOV desk on its own (brokers found, emails drafted); `off` is the rollback | bov-desk.md |
 | `BOV_AUTOPILOT` | off | send the BOV desk's drafts without waiting for the owner, behind four gates; off, nothing reaches a broker until a person presses Send | bov-desk.md |

@@ -5757,5 +5757,11 @@
     "type": "improvement",
     "title": "Older comps count higher when the building being valued is newer",
     "details": "A new building sells for more per square foot than an old one, and the search often has nothing as new as the building to compare it with: a 2025 industrial building in Camarillo that sold at $340/SF was valued off 1989 sales at $209–$235. For offices, industrial and retail, a comp older than the building is now raised about 1% for each year it is older, up to 30 years (at most 35%). A comp as new or newer is left alone, because an older building has often been renovated and no record says so. Measured before shipping: on 45 buildings that have sold, searched twice, estimates came closer on 12 and 14 buildings and further off on 5 and 5; raising every estimate by the same flat amount instead made things worse, so the gain is the age, not a nudge upward. On the saved-comps lab it was the only change that beat the noise, office most of all. The comp table’s adj note, the how-this-is-calculated sentence and the chart say when a comp was raised for age. Houses are not changed."
+  },
+  {
+    "date": "2026-12-01",
+    "type": "improvement",
+    "title": "Saved deals join a commercial report only when its search came back thin",
+    "details": "Every office, industrial and retail report used to take in every saved sale of its type within ten miles, on top of the comps the search picked for that building. Most of those saved rows are listings, many of them asking prices, and on buildings that have sold they made estimates worse: the average miss rose from 33% to 37% on one test run and from 36% to 38% on another. Now saved sales join only a report whose search found fewer than four priced sales, where they still help: 32.5% and 34.3% on the same two runs, closer than before on 16 and 14 buildings and further off on 10 and 7. Saved leases, houses, apartments and land are unchanged. Most commercial reports now show only the comps the search found; a thin one still gets the saved deals. CORPUS_RADIUS_THIN=off turns it back."
   }
 ]

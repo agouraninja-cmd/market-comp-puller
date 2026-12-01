@@ -87,6 +87,28 @@ paths:
   building's comp. Blended extras join
   the table and the Low / Likely / High math; a free report turns extras
   into `locked_basis` so the dollar range still matches Pro.
+  **Saved SALES join a commercial report only when its search came back
+  thin (2026-12-01; the owner: "keep improving the comp selection").** For
+  Industrial, Office and Retail, `blendNearbyComps` adds saved sales only
+  when the search's own comps hold fewer than `THIN_BELOW` (4) priced sales
+  that the valuation can read a $/SF from (`searchPricedSales`, reading
+  `VALUATION.salePsfOf`); saved leases join every report as before, and
+  houses, apartments and land blend as they always did. The blend added
+  every sale of the type within ten miles, mostly listings and many of them
+  asking prices under a sale date, on top of comps the search had chosen
+  for this building, and on the truth test that made reports WORSE: mean
+  miss 33.4% -> 37.0% and 36.4% -> 37.8% over the search alone. Blending
+  only when thin: 32.5% and 34.3%, closer than the old blend on 16 and 14
+  buildings and further on 10 and 7. The cut at 4 was the best of 3-6 on
+  both passes and is the line the hero's trimmed range and the wider search
+  already draw. Leaving out ask-worded rows, rows from before 2026-08-13,
+  listing rows (public record and news only), rows past 5 miles, or giving
+  extras the estimate weight did not fix the always-blend; only blending
+  less did. `blend-corpus.js`' comment has the table. Rollback is
+  `CORPUS_RADIUS_THIN=off` (blend every report). Visible effect: most
+  commercial member reports carry no saved deals now (35 of 45 truth-test
+  reports had four priced sales of their own), so the comp table is shorter
+  there; a thin report still gets them.
   Harvest Census-geocodes new rows before the insert (fire-and-forget with
   the rest of harvest); unlocated existing rows backfill up to 8 per request
   and join the *next* search. A deal with no point is skipped, not guessed as
@@ -402,9 +424,9 @@ paths:
       miles, refitted, the target's own rows excluded): mean miss 33.8% ->
       37.6% and 37.6% -> 39.7%, closer on 18 and 13, further on 18 and 20.
       The truth test skips the blend (internal caller), so a member's report
-      may be LESS accurate than this score; the corpus holds asking prices
-      under sale dates, which is the likely cause. Not acted on: worth its own
-      look before anything changes.
+      was LESS accurate than this score. Acted on the same day: saved sales
+      now join only a thin commercial report ("Saved SALES join a commercial
+      report only when its search came back thin", above).
     - **The true size in place of the looked-up one**: no better. Where the
       two differ the answer key is usually the doubt (a six-building park's
       price, a size the set itself calls doubtful), not the lookup.

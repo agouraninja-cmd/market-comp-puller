@@ -553,3 +553,67 @@ test("a blend picks up a range-priced deal it used to skip", () => {
   assert.equal(out.comps.length, 1, "the range-priced deal now reaches the report");
   assert.match(out.comps[0].address, /900 Range Way/);
 });
+
+// --- Saved sales only when the search came back thin (2026-12-01) -----------
+// Industrial, Office and Retail take saved SALES only when the search's own
+// comps hold fewer than four priced sales; saved leases always join.
+
+const BLEND = require("../blend-corpus");
+
+function searchSales(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    address: `${10 + i} Search Ave, Boise, ID`, date: "Feb 2026", transaction: "Sale",
+    price_or_rate: "3000000", size_sqft: "30000", source_type: "listing",
+  }));
+}
+
+test("a commercial report whose search kept four priced sales takes no saved sale", () => {
+  const rep = report({ comps: searchSales(4) });
+  for (const type of ["Industrial", "Office", "Retail"]) {
+    const out = blendNearbyComps(rep, [row()], { ...OPTS, propertyType: type });
+    assert.equal(out, rep, type);
+  }
+});
+
+test("a commercial report with three priced sales still takes saved sales", () => {
+  const out = blendNearbyComps(report({ comps: searchSales(3) }), [row()], { ...OPTS, propertyType: "Industrial" });
+  assert.equal(out.corpus_count, 1);
+  assert.equal(out.comps.length, 4);
+});
+
+test("saved leases join a filled commercial report all the same", () => {
+  const lease = row({ address: "700 Lease Ln, Boise, ID", transaction: "Lease", price_or_rate: "$12.00/SF/yr", price_per_sqft: "12" });
+  const out = blendNearbyComps(report({ comps: searchSales(5) }), [row(), lease], { ...OPTS, propertyType: "Office" });
+  assert.equal(out.corpus_count, 1);
+  assert.equal(out.comps[out.comps.length - 1].address, "700 Lease Ln, Boise, ID");
+});
+
+test("only priced sales the valuation can read count toward the four", () => {
+  // Leases, unpriced sales and a sale with a price but no size are not a $/SF.
+  const comps = searchSales(3).concat([
+    { address: "1 L St, Boise, ID", transaction: "Lease", price_or_rate: "$10/SF/yr", price_per_sqft: "10" },
+    { address: "2 U St, Boise, ID", transaction: "Sale", price_or_rate: "Undisclosed" },
+    { address: "3 N St, Boise, ID", transaction: "Sale", price_or_rate: "$2,000,000" },
+  ]);
+  assert.equal(BLEND.searchPricedSales({ comps }), 3);
+  const out = blendNearbyComps(report({ comps }), [row()], { ...OPTS, propertyType: "Retail" });
+  assert.equal(out.corpus_count, 1);
+  // A saved deal already in the list does not count as the search's.
+  assert.equal(BLEND.searchPricedSales({ comps: searchSales(3).concat([{ ...searchSales(1)[0], from_corpus: true }]) }), 3);
+});
+
+test("houses, apartments, land and an untyped call blend as before", () => {
+  const rep = report({ comps: searchSales(6) });
+  for (const type of ["Residential", "Multifamily", "Land", undefined]) {
+    const near = row({ ll: offsetMiles(BOISE, 0.5) });
+    const out = blendNearbyComps(rep, [near], { ...OPTS, propertyType: type });
+    assert.equal(out.corpus_count, 1, String(type));
+  }
+});
+
+test("thinOnly: false (CORPUS_RADIUS_THIN=off) blends a filled commercial report", () => {
+  const out = blendNearbyComps(report({ comps: searchSales(6) }), [row()], { ...OPTS, propertyType: "Industrial", thinOnly: false });
+  assert.equal(out.corpus_count, 1);
+  assert.equal(BLEND.THIN_BELOW, 4);
+  assert.deepEqual(Array.from(BLEND.THIN_ONLY_TYPES).sort(), ["Industrial", "Office", "Retail"]);
+});

@@ -1003,6 +1003,51 @@ and exporting each slide to PNG (a PowerShell one-liner, no dependency).
    it looks"); it needs closed sales paired with their own asks.
    `test/valuation.test.js` holds the three rules.
 
+3k. **An older commercial comp is raised toward the subject's vintage
+   (2026-12-01; the owner: "lets improve the accuracy").** `valueFromComps`
+   multiplies each Industrial, Office and Retail sale comp's $/SF by
+   `ageRestateFactor(comp year, subject year, type)` beside the size
+   restatement (3g): `exp(0.01 x years)` when the comp is OLDER than the
+   subject, the gap capped at 30 years (at most 1.35x); 1 when the comp is as
+   new or newer, when either year is missing, and for every other type.
+   `valuation.js`'s comment above `AGE_RESTATE` is the specification and holds
+   the measurements. Four things to know:
+   - **Why up only.** New buildings kept coming in low because their comps
+     were decades older (a 2025 Camarillo building at $340/SF valued off 1989
+     sales at $209-$235). Restating both ways also pushed old buildings down
+     (a 1927 Santa Clarita building), and on the truth test that half made
+     reports worse: an old building is often renovated and nothing says so.
+   - **Measured three ways** (corpus.md, "The accuracy lab" and "The truth
+     test"): the lab clears the noise (-0.4 points over 271 sales, -3.8 to
+     -0.1; Office -5.8), and on two truth-test passes it was closer on 12 and
+     14 buildings, further on 5 and 5. A flat uplift of the same size scored
+     WORSE on both passes, so the gain is the vintage, not a nudge upward. It
+     is about a point of mean miss; the larger error is still which comps a
+     search finds.
+   - **Four surfaces moved with it**, each through one helper so they agree:
+     the adj mark names it (`indexedPsfNote`: "raised for age (built in 1990,
+     your building in 2020, and newer buildings sell for more per SF)",
+     after the trend and the size parts), the mechanics sentence adds a
+     clause when `val.ageRestated > 0`, the badge legend reads
+     `adjustedWords` ("time-, size- and age-adjusted"), and the band's
+     `restated` flag is true for either restatement, with `sized` / `aged`
+     saying which: Likely reads `restatedMedianLabel` ("median at your size"
+     where the size restatement ran, "adjusted median" where only age did;
+     the Excel label follows) and the scatter's note reads `countedAtPhrase`.
+     `countedPsf` takes `subjectYear` and carries `age`; `countedPsfOf` and
+     the scatter's ticks pass `subjectYearForMatch(parsed)`, or an aged band
+     would sit over unaged ticks.
+   - **Nothing else had to move.** `compWeight` is untouched (the ⚠ pair with
+     comp-gate.js did not move), `basisRow` already carries `year_built`, so a
+     free report's range still matches Pro, and the sample reports (index.html
+     and home-page.js) give no subject year, so their figures are unchanged.
+     bulk rows, building sheets, the backtest and `/admin`'s accuracy card all
+     go through `valueFromComps` and follow. A saved property's value can step
+     up the next time it is refreshed. `scripts/accuracy-lab.js --only age`
+     re-measures it (off, 0.8%, 1.2%, both ways, houses too).
+   Pictures (the sample report with its subject marked built in 2024, before
+   and after) were taken on the stand-in server, desktop and phone.
+
 3. **All valuation math is client-side; the model only supplies market
    figures.** (Since 2026-11-27 the comps' range below is blended with the
    building's own recent sale when the report holds a vetted one: the note at

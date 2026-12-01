@@ -5751,5 +5751,11 @@
     "type": "fix",
     "title": "Find a property’s owner accepts an address without commas",
     "details": "“1210 N 17th St Boise ID” was refused with “Add the city and state” because the check only looked for a comma before the state or a ZIP code. An address that ends in a state code or name (after a street and a city) now counts; “Ct” alone is still read as Court, not Connecticut."
+  },
+  {
+    "date": "2026-12-01",
+    "type": "improvement",
+    "title": "Older comps count higher when the building being valued is newer",
+    "details": "A new building sells for more per square foot than an old one, and the search often has nothing as new as the building to compare it with: a 2025 industrial building in Camarillo that sold at $340/SF was valued off 1989 sales at $209–$235. For offices, industrial and retail, a comp older than the building is now raised about 1% for each year it is older, up to 30 years (at most 35%). A comp as new or newer is left alone, because an older building has often been renovated and no record says so. Measured before shipping: on 45 buildings that have sold, searched twice, estimates came closer on 12 and 14 buildings and further off on 5 and 5; raising every estimate by the same flat amount instead made things worse, so the gain is the age, not a nudge upward. On the saved-comps lab it was the only change that beat the noise, office most of all. The comp table’s adj note, the how-this-is-calculated sentence and the chart say when a comp was raised for age. Houses are not changed."
   }
 ]

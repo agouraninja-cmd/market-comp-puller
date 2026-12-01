@@ -36,7 +36,56 @@
 // ---------------------------------------------------------------------------
 
 const { isAggregateAddress } = require("./corpus-audit.js");
-const { sameBuilding } = require("./valuation.js");
+const { sameBuilding, salePsfOf: valuationPsfOf } = require("./valuation.js");
+
+// ---------------------------------------------------------------------------
+// SAVED SALES ONLY WHEN THE SEARCH CAME BACK THIN (2026-12-01)
+// ---------------------------------------------------------------------------
+// For Industrial, Office and Retail, saved SALES join a report only when the
+// search's own comps hold fewer than THIN_BELOW priced sales (a $/SF the
+// valuation can read). Saved leases still join every report as before.
+//
+// Why: the search picks comps for THIS building (its size, age, submarket and
+// kind), and the saved deals are every sale of the type within ten miles, most
+// of them listings (836 of the 980 corpus rows on 2026-12-01) and many of those
+// asking prices under a sale date (corpus.md). On a report the search already
+// filled, they diluted the comps that were chosen. Measured on the truth test
+// (scripts/truth-test.js), 45 sold buildings searched twice, the kept reports
+// replayed three ways, valued by the production math:
+//
+//                         pass 1 mean miss   pass 2 mean miss
+//   search comps only          33.4%             36.4%
+//   every report blended       37.0%             37.8%   (before this)
+//   blended only when thin     32.5%             34.3%   (this)
+//
+// Against what members got before, this was closer on 16 and 14 buildings and
+// further on 10 and 7; against the search alone, closer on 8 and 9, further
+// on 2 and 4, so when the search is thin the saved deals still help. The cut
+// at 4 was the best of 3, 4, 5 and 6 on both passes, and it is the line the
+// rest of the product already draws: four sale comps is where the hero's
+// range is trimmed and where comp-fit.js spends a wider search.
+//
+// Only the three types it was measured on. Houses keep their one-mile blend
+// (the truth set holds none), and Multifamily and Land were not measured.
+// `opts.thinOnly === false` (server.js CORPUS_RADIUS_THIN=off) blends every
+// report, as before.
+const THIN_BELOW = 4;
+const THIN_ONLY_TYPES = new Set(["Industrial", "Office", "Retail"]);
+
+// Priced sale comps the search itself returned: rows the valuation can read a
+// $/SF from (valuation.js's own reading, so "priced" means what the range
+// means by it). Saved deals already blended in do not count.
+function searchPricedSales(report) {
+  const comps = report && Array.isArray(report.comps) ? report.comps : [];
+  return comps.filter((c) => c && typeof c === "object" && c.from_corpus !== true
+    && !isLeaseRow(c) && valuationPsfOf(c) > 0).length;
+}
+
+// Whether saved SALES may join this report.
+function salesBlendAllowed(report, propertyType, thinOnly) {
+  if (thinOnly === false || !THIN_ONLY_TYPES.has(propertyType)) return true;
+  return searchPricedSales(report) < THIN_BELOW;
+}
 
 const RADIUS_MILES = 10;
 // Houses trade by neighborhood, not metro. The search prompt already asks
@@ -307,6 +356,8 @@ function blendNearbyComps(report, rows, opts) {
   const subjectPsf = o.propertyType === "Residential" ? impliedSubjectPsf(report, o) : 0;
   const manufactured = o.propertyType === "Residential" ? searchIsManufactured(report, o.subjectAddress) : null;
   const txFocus = o.txFocus === "sales" || o.txFocus === "leases" ? o.txFocus : null;
+  // Read off the search's own comps, before any saved deal joins them.
+  const salesAllowed = salesBlendAllowed(report, o.propertyType, o.thinOnly);
 
   const comps = Array.isArray(report.comps) ? report.comps : [];
   const seen = new Set(comps.map((c) => keyOf(c)));
@@ -315,6 +366,7 @@ function blendNearbyComps(report, rows, opts) {
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!row || typeof row !== "object") continue;
     if (txFocus && isLeaseRow(row) !== (txFocus === "leases")) continue;
+    if (!salesAllowed && !isLeaseRow(row)) continue;
     if (!priced(row)) continue;
     if (aggregateOf(row.address)) continue;
     const d = parseDealDate(row.deal_date || row.date);
@@ -395,4 +447,8 @@ module.exports = {
   salePsfOf,
   FIELD_MAP,
   attachCompDistances,
+  searchPricedSales,
+  salesBlendAllowed,
+  THIN_BELOW,
+  THIN_ONLY_TYPES,
 };

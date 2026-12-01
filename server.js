@@ -4862,6 +4862,11 @@ const leadSiblings = () => (LEAD_METRO ? siblingMarkets : null);
 // serialization. Default ON; `off` restores search-only reports. Harvest
 // still writes either way.
 const CORPUS_RADIUS = !/^(0|off|false|no)$/i.test(String(process.env.CORPUS_RADIUS || ""));
+// Saved SALES join an Industrial, Office or Retail report only when its own
+// search returned fewer than four priced sales (2026-12-01, measured on the
+// truth test; blend-corpus.js has the numbers). Default ON; `off` blends every
+// report, as before. Saved leases and every other type are unchanged.
+const CORPUS_RADIUS_THIN = !/^(0|off|false|no)$/i.test(String(process.env.CORPUS_RADIUS_THIN || ""));
 
 // Archive-first retrieval (transition plan §4.3: archive -> corpus -> web).
 // A broker whose OWN vault already holds 4+ usable comps for this market +
@@ -12593,6 +12598,10 @@ async function finishReportForViewer(rep, ctx) {
       marketNote: noteOk,
       subjectSize: sizeOk || GATE.numericValue(rep && rep.subject_size_sqft) || 0,
       txFocus: txFocusOk,
+      // Saved SALES join an Industrial, Office or Retail report only when
+      // its own search came back with fewer than four priced sales
+      // (blend-corpus.js, "SAVED SALES ONLY WHEN THE SEARCH CAME BACK THIN").
+      thinOnly: CORPUS_RADIUS_THIN,
     });
     if (merged && merged.corpus_count) {
       const radiusMi = RADIUSBLEND.radiusMilesFor(typeOk, noteOk);
@@ -37368,6 +37377,9 @@ server.listen(PORT, () => {
       : "⚠  Email confirmation is ON but outbound mail is not configured (EMAIL_FROM + RESEND_API_KEY): confirm links are written to this log, and a new password account stays unconfirmed until one is opened. Google sign-ins are unaffected.");
   console.log(CORPUS_RADIUS
     ? "📍 Corpus radius blend ON — saved deals within 10 miles join CRE reports, 1 mile for houses (set CORPUS_RADIUS=off to disable)."
+      + (CORPUS_RADIUS_THIN
+        ? " Saved sales join an industrial, office or retail report only when its search found fewer than 4 priced sales (CORPUS_RADIUS_THIN=off blends every report)."
+        : " CORPUS_RADIUS_THIN=off: saved sales join every report.")
     : "📍 Corpus radius blend off (CORPUS_RADIUS=off) — reports are search-only.");
   console.log(GUEST_GATE_ON
     ? `🔐 Guest search cap: ${GUEST_SEARCH_LIMIT} free search(es) per visitor, then free sign-in (set GUEST_SEARCH_LIMIT, "off" disables).`

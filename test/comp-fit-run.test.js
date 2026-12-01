@@ -217,6 +217,10 @@ test("saved deals are fitted before they join a report, and a set-aside comp can
     STREAM_ANTHROPIC: "off", SEARCH_API_URL: stub.url,
     COMP_WIDER_SEARCH: "on",
     DATA_FILES: { "comp-corpus.jsonl": SAVED_ROWS.map((r) => JSON.stringify(r)).join("\n") + "\n" },
+    // This search keeps four priced sales, so since 2026-12-01 no saved sale
+    // joins it (blend-corpus.js, THIN_BELOW; the last subtest). The fit of the
+    // saved deals is what these subtests check, so they blend every report.
+    CORPUS_RADIUS_THIN: "off",
     ...extra,
   });
   // Everything a visitor's report is valued from: the comps shown in full
@@ -254,5 +258,14 @@ test("saved deals are fitted before they join a report, and a set-aside comp can
     assert.equal(r2.corpus_count, 6);
     assert.equal(basisOf(r2), 10);
     assert.doesNotMatch(JSON.stringify(r2), /next to the target|north of the target/, "notes stay off the page either way");
+  });
+
+  await t.test("by default a search that kept four priced sales takes no saved sale", async (t2) => {
+    const on = await boot({ CORPUS_RADIUS_THIN: "" });
+    t2.after(() => on.stop());
+    const r3 = await (await search(on.base, "76 Inverness Dr E, Englewood, CO")).json();
+    assert.equal(r3.corpus_count, undefined, "no saved deal joined");
+    assert.equal(basisOf(r3), 4, "the search's own four comps, and nothing else");
+    assert.ok(!r3.comps.some((c) => c.from_corpus));
   });
 });

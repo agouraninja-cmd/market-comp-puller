@@ -10371,6 +10371,39 @@ Rules:
 - Record the street portion of an address exactly as printed. When the document names the city but omits the state, append the state only when the document itself proves it (its letterhead, its market name, its other rows), written as "City, ST". Never guess a state the document does not support, and never append a city the document does not name.
 - Do not include a verified flag or a source_url.`;
 
+// ---------------------------------------------------------------------------
+// Prompt experiments (2026-12-01). A candidate change to which comps the
+// search picks can only be measured by real searches on buildings that have
+// sold (scripts/truth-test.js, `--experiment <name>`), and a prompt change
+// that has not been measured must never reach a member. So a named block
+// here is added to the prompt ONLY when an internal caller (x-admin-key)
+// names it in the /api/comps body; for anybody else the field is ignored.
+// A run with an experiment never reads or writes the shared cache
+// (runCompSearch), so a member can never be served an experimental report.
+// Its comps are still harvested: they are real deals.
+// An unknown name is a 400, never the control prompt under a new label.
+// Keep a block here only while it is being measured; ship one by moving its
+// words into buildPrompt and deleting it from this map.
+// ---------------------------------------------------------------------------
+const PROMPT_EXPERIMENTS = {
+  // The 2026-12-01 truth-test audit: the worst steady misses were buildings
+  // priced off a different product (bulk warehouses for flex/R&D), a cheaper
+  // town next door (Oxnard and Moorpark for Newbury Park and Camarillo,
+  // Glendale and Pasadena for Calabasas), and asking prices standing in for
+  // sales (Middleburg's comps were three asks out of four).
+  comparability: [
+    `COMPARABLE MEANS THE SAME PRODUCT, IN THE SAME PRICE TIER (this sharpens NEAREST FIRST and SIZE FIT above, and does not relax any rule in this prompt):`,
+    `1. Same use and quality. First decide what the target is: for industrial, flex/R&D, light industrial or manufacturing, warehouse/distribution, or cold storage; for office, medical, Class A, or Class B/C; for retail, a single-tenant net-leased building, an unanchored or strip center, an anchored center, or a restaurant pad. Prefer comps of that same kind. A big distribution warehouse is not a comp for a flex/R&D building, and a Class C office is not a comp for a Class A one.`,
+    `2. Same price tier of location. Neighbouring cities can trade at very different prices per square foot (an affluent or coastal suburb against the inland logistics town beside it). Prefer a sale in the target's own city, or in a neighbouring area that trades at the same price level, over a nearer sale across such a line. When you must use a cheaper or pricier area, say so in "summary".`,
+    `3. Closed sales first. An asking price is the seller's hope, not a sale. Use closed sales of comparable buildings first, and include an active listing only when fewer than 3 such closed sales can be found; date it "Active" or "Listed Mon YYYY" as the date rules say.`,
+  ].join("\n"),
+};
+
+function promptExperimentBlock(extra) {
+  const name = extra && typeof extra.experiment === "string" ? extra.experiment : "";
+  return name && Object.prototype.hasOwnProperty.call(PROMPT_EXPERIMENTS, name) ? PROMPT_EXPERIMENTS[name] : "";
+}
+
 function buildPrompt(address, type, note, months, maxComps, txFocus, verifiedComps, subjectSizeSqft, corpusComps, corpusNearby, corpusListed, subjectDetails, lane = "solo", extra = null) {
   // Our own saved rows for the TARGET's address are never shown to the model
   // (2026-11-27). They were how the subject's own sale came back as a comp of
@@ -10696,6 +10729,8 @@ function buildPrompt(address, type, note, months, maxComps, txFocus, verifiedCom
     wantsConstruction
       ? `MATCH AGE AND CONSTRUCTION: a building's age and how it is built move its price as much as its size does. Prefer comps built within about 15 years of the target and of the same construction type (a tilt-up concrete warehouse is a different product from a metal building; a steel-frame office from a wood-frame one). When the only comparable deals are materially older, newer, or built differently than the target, include them but say so plainly in "summary".`
       : "",
+    // Empty unless an internal caller named an experiment (PROMPT_EXPERIMENTS).
+    promptExperimentBlock(extra),
     verifiedBlock,
     corpusBlock,
     nearbyBlock,
@@ -12254,7 +12289,10 @@ async function checkLinksAndSettle(report, type, address, txFocus) {
   return dead;
 }
 
-async function getComps(address, type, note, months, maxComps, txFocus, subjectSizeSqft, verifiedComps, corpus = { comps: [], coverage: 0, fresh: false }, subjectDetails = {}, onProgress = null, stats = null) {
+async function getComps(address, type, note, months, maxComps, txFocus, subjectSizeSqft, verifiedComps, corpus = { comps: [], coverage: 0, fresh: false }, subjectDetails = {}, onProgress = null, stats = null, experiment = null) {
+  // A named prompt experiment (PROMPT_EXPERIMENTS; internal callers only,
+  // checked by the route) rides every lane that picks comps.
+  const expExtra = experiment ? { experiment } : null;
   if (verifiedComps.length) {
     console.log(`Offering ${verifiedComps.length} verified comp(s) to the model for ${type}.`);
   }
@@ -12275,8 +12313,8 @@ async function getComps(address, type, note, months, maxComps, txFocus, subjectS
     // duplicates the merge has to throw away.
     // Progress rides the PRIMARY lane only. Two concurrent streams would
     // interleave and double-count the search numbers the bar advances on.
-    const primaryCall = solo((attempt) => callAnthropicOnce(address, type, note, months, laneComps, txFocus, verifiedComps, subjectSizeSqft, corpus, subjectDetails, "primary", perLane, progressFor(onProgress, attempt), stats), onProgress, stats);
-    const recordsCall = callAnthropicOnce(address, type, note, months, laneComps, txFocus, [], subjectSizeSqft, { comps: [] }, subjectDetails, "records", perLane)
+    const primaryCall = solo((attempt) => callAnthropicOnce(address, type, note, months, laneComps, txFocus, verifiedComps, subjectSizeSqft, corpus, subjectDetails, "primary", perLane, progressFor(onProgress, attempt), stats, expExtra), onProgress, stats);
+    const recordsCall = callAnthropicOnce(address, type, note, months, laneComps, txFocus, [], subjectSizeSqft, { comps: [] }, subjectDetails, "records", perLane, null, null, expExtra)
       .catch((err) => {
         // The records lane is additive. Losing it costs comps and provenance
         // mix, never the report — no retry, since retrying serially here would
@@ -12292,14 +12330,14 @@ async function getComps(address, type, note, months, maxComps, txFocus, subjectS
     // surface (cache, harvest, snapshot, gate, share) sees the same badges.
     const firstLegMs = Date.now() - searchStartedAt;
     const dead = await checkLinksAndSettle(merged, type, address, txFocus);
-    await refineComps(merged, { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails, deadUrls: dead, onProgress, stats, searchStartedAt, firstLegMs });
+    await refineComps(merged, { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails, deadUrls: dead, onProgress, stats, searchStartedAt, firstLegMs, experiment });
     return merged;
   }
 
-  const report = await solo((attempt) => callAnthropicOnce(address, type, note, months, maxComps, txFocus, verifiedComps, subjectSizeSqft, corpus, subjectDetails, "solo", null, progressFor(onProgress, attempt), stats), onProgress, stats);
+  const report = await solo((attempt) => callAnthropicOnce(address, type, note, months, maxComps, txFocus, verifiedComps, subjectSizeSqft, corpus, subjectDetails, "solo", null, progressFor(onProgress, attempt), stats, expExtra), onProgress, stats);
   const firstLegMs = Date.now() - searchStartedAt;
   const dead = await checkLinksAndSettle(report, type, address, txFocus);
-  await refineComps(report, { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails, deadUrls: dead, onProgress, stats, searchStartedAt, firstLegMs });
+  await refineComps(report, { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails, deadUrls: dead, onProgress, stats, searchStartedAt, firstLegMs, experiment });
   return report;
 }
 
@@ -12389,7 +12427,7 @@ async function placeCompsForFit(report, address) {
 async function refineComps(report, ctx) {
   if (!COMP_FIT || !report || !Array.isArray(report.comps)) return;
   const { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails,
-          deadUrls, onProgress, stats, searchStartedAt = 0, firstLegMs = 0 } = ctx;
+          deadUrls, onProgress, stats, searchStartedAt = 0, firstLegMs = 0, experiment = null } = ctx;
   try {
     const subjectSqft = Number(subjectSizeSqft) > 0 ? Number(subjectSizeSqft)
       : (GATE.numericValue(report.subject_size_sqft) || 0);
@@ -12426,7 +12464,7 @@ async function refineComps(report, ctx) {
     }
     const wider = await callAnthropicOnce(address, type, note, months, ask, "sales", [], subjectSqft,
       { comps: [] }, subjectDetails, "wider", WIDER_SEARCH_USES, null, stats,
-      { exclude: COMPFIT.knownAddresses(report), deadlineMs: allowance.deadlineMs })
+      { exclude: COMPFIT.knownAddresses(report), deadlineMs: allowance.deadlineMs, experiment })
       .catch((err) => { console.warn("Wider search failed; keeping the first search's comps.", err && err.message); return null; });
     if (!wider || !Array.isArray(wider.comps) || !wider.comps.length) return;
     const widerDead = await applySourceLinkCheck(wider, type, address);
@@ -12738,7 +12776,13 @@ async function runCompSearch({
   // [] for everyone who is not a broker with rows here, which restores today's
   // behaviour byte for byte.
   vaultRows = [],
+  // A named prompt experiment (PROMPT_EXPERIMENTS), internal callers only.
+  // Its report never touches the shared cache, read or write: the cache is
+  // keyed by property, and the next member to search that address must get
+  // the prompt every member gets.
+  experiment = null,
 }) {
+  if (experiment) skipCache = true;
   // Verified comps are fetched once, both for the model and as part of the
   // cache key — approving a new broker comp naturally invalidates any cached
   // report for that property type.
@@ -12857,7 +12901,7 @@ async function runCompSearch({
   // the call's search count, output size, rescue history and spend.
   const billedT0 = Date.now();
   const result = await getComps(addressOk, typeOk, noteOk, monthsOk, maxCompsOk, txFocusOk, searchSize, verifiedComps, corpus, detailsOk,
-    typeof onProgress === "function" ? onProgress : null, callStats);
+    typeof onProgress === "function" ? onProgress : null, callStats, experiment);
   // With the size supplied (memo hit), the prompt skips the lookup and
   // the payload has no subject_size_sqft — carry the remembered size
   // into the report so the client's hero math and size autofill still
@@ -12883,7 +12927,9 @@ async function runCompSearch({
   // lands where it belongs: the broker's own repeat search re-runs at the
   // floored budget instead of hitting a cache entry, and the public cache
   // simply gains nothing rather than gaining something worse.
-  if (!corpus.archiveStrong || corpusIsStrong(corpus)) {
+  if (experiment) {
+    console.log(`Prompt experiment "${experiment}" not cached: ${addressOk} — ${typeOk}`);
+  } else if (!corpus.archiveStrong || corpusIsStrong(corpus)) {
     await storeCachedSearch(cacheKey, result, { address: addressOk, type: typeOk });
   } else {
     console.log(`Archive-assisted report not cached (vault-subsidized budget): ${addressOk} — ${typeOk}`);
@@ -23570,7 +23616,7 @@ const server = http.createServer((req, res) =>
             error: "Too many searches from this connection. Please wait a few minutes and try again.",
           });
         }
-        const { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails, stream, fresh } = JSON.parse(body || "{}");
+        const { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails, stream, fresh, experiment } = JSON.parse(body || "{}");
         // Entitlements are resolved BEFORE anything else reads the body's
         // knobs: the lookback ceiling below depends on them, and every exit
         // from here on serializes through gateReport().
@@ -23597,6 +23643,15 @@ const server = http.createServer((req, res) =>
         // guarded below, because the derivable-window path can serve a
         // report derived from the previous run's entry just as easily.
         const skipCache = internal && fresh === true;
+        // A named prompt experiment (PROMPT_EXPERIMENTS): the truth test's,
+        // internal callers only. Anybody else's field is ignored outright, so
+        // no member's report is ever built from an unmeasured prompt; an
+        // internal caller's unknown name is refused rather than run as the
+        // control under a new label.
+        const experimentOk = internal && typeof experiment === "string" && experiment !== "" ? experiment : null;
+        if (experimentOk && !Object.prototype.hasOwnProperty.call(PROMPT_EXPERIMENTS, experimentOk)) {
+          return sendJson(res, 400, { error: `Unknown prompt experiment "${experimentOk.slice(0, 40)}".` });
+        }
         // Opt in via the body, not Accept: the body is already parsed, and
         // gen-market-seed.js (the other /api/comps caller) simply never sends
         // the flag, so it keeps getting one plain JSON body.
@@ -23745,6 +23800,7 @@ const server = http.createServer((req, res) =>
             address: addressOk, type: typeOk, note: noteOk, months: monthsOk,
             maxComps: maxCompsOk, txFocus: txFocusOk, subjectSizeSqft: sizeOk,
             subjectDetails: detailsOk, skipCache, plan: ent.plan,
+            experiment: experimentOk,
             // The rows read above the gate closure — the search budget and the
             // serialization blend see the SAME list, so the report the floored
             // budget produces always carries the comps that justified it.

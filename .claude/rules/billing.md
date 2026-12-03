@@ -375,6 +375,11 @@ trial subscription lapses keeps their book.
   visitor's own greyed-out controls. `billing` is `PRO_ENABLED &&
   STRIPE_CONFIGURED`: the UI needs both, since checkout 503s without Stripe
   keys and a Buy button that can only fail is worse than no button.
+  Since 2026-12-03 the `pro` block carries `canUseConnector` beside
+  `canBulkValue`, and the response carries `mcp` (whether `MCP=on`, so
+  Settings can offer Connected apps only where there can be one). Both are
+  presentation only: the connector's routes 404 with `MCP` off and ask
+  `getEntitlements` themselves on every call.
 - `GET /api/pricing` — what is on sale to this caller: `{ billing, annual }`.
   It carried the founding-member counter (a DB read, which is why it lived
   apart from `/api/config`) until 2026-09-25, when the founding offer stopped
@@ -481,6 +486,17 @@ trial subscription lapses keeps their book.
   `GET /api/portfolio`, and a trial account sees values until the trial ends.
   **Bulk valuation** is Pro-only as well (`canBulkValue` / `bulkMaxAddresses`)
   — see its own section below.
+  **Connecting Claude** is Pro-only too (`canUseConnector`, 2026-12-03;
+  mcp.md), set beside `canBulkValue` in every branch of
+  `computeEntitlements` and for bulk's reason (every report Claude runs is
+  a billed search): admin true; `PRO_ENABLED` off **false**; tester true;
+  trial true; a subscription `pro`, so a firm seat carries it through
+  `getEntitlements`' fallback. Not reachable through a one-report unlock (it
+  runs reports on any address) or a `vault_beta` grant (the vault, none of
+  Pro's searches). `/mcp`, the consent page and its POST ask
+  `getEntitlements(user, reportId, false)` afresh, never as an admin, so
+  the team's comped Pro does not reach the connector (connect with a tester
+  account). Tests: `test/entitlements.test.js`, `test/pro-trial-run.test.js`.
   The **Address Explorer** is Pro-only too (`canExploreAddresses`) — see the
   amendment in its spec for why that gate needs a browser half AND a server
   half, and for the `proConfig` temporal-dead-zone trap that shapes the

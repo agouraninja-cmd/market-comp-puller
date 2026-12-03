@@ -62,7 +62,10 @@ paths:
     `meta.curation.ownSaleOff`). All three callers in server.js pass them:
     the worker (`runBulkItem`), the re-value route
     (`POST /api/bulk/item/size`, which also reads the switch off the saved
-    report) and `valueShelfReports` (a firm's building sheet).
+    report) and `valueShelfReports` (a firm's building sheet). Since
+    2026-12-03 the Claude connector is two more, and passes them too:
+    `mcpRunCompReport` and `mcpOpenStored` (a saved report's own
+    `addressTyped` and switch; mcp.md).
   - **The asking price that can touch the sale is the listing the SEARCH
     found** (`report.subject_asking`), never the row's own Asking column. The
     row's own still weights the comps (`subjectPsfOf`), as it has since
@@ -81,6 +84,36 @@ paths:
     report: that report's sale carries no stamp, so nothing leans on it. The
     two still agree. Re-running the address is what brings the new rule.
   - Tests: `test/bulk-own-sale.test.js`.
+
+- **A row's answer carries the confidence grade, and a run has a second
+  door (2026-12-03, for the Claude connector; mcp.md).** Three changes,
+  none changing what `/bulk` does:
+  - **`valueFromReport` returns `confidence`**: `VALUATION.confidenceGrade`
+    over the row's sale comps, with the very options (`compOpts`) its value
+    was weighed with, so the grade weighs each comp as the value did. Null
+    wherever the report page's hero draws none: a figure the building's own
+    sale is weighed into (at ANY weight, the hero's `led` rule, not
+    `ownSaleLeads`' 0.5; rule 17), a leases-only search, net lease mode, and
+    outside Industrial, Office and Retail. No other output changed. The
+    connector's `run_comp_report` and `get_report` read it; the `/bulk` page
+    does not show it and `bulk_job_items` has no column for it.
+    `test/bulk.test.js` pins it.
+  - **`startBulkJob(user, ent, input)` has two callers**: `POST /api/bulk`
+    and the connector's `bulk_value`. It holds everything the route did
+    below its ladder (type and focus checks, the address list, the
+    one-address subject, one live job, `BULK_DAILY_ADDRESSES`, the provider
+    key, the inserts, the fire-and-forget worker) and answers
+    `{ status, body }`. It asks nothing the ladder asked: each caller checks
+    signed in, `canBulkValue` and a database first (the route through
+    `openBulk`; the connector by its bearer, `canUseConnector` and its own
+    `canBulkValue` check). The route keeps its size guard, its per-IP limit,
+    the parse and the catch; the connector keys its limit on the member
+    (`mcpbulk:`), never the IP. A refusal added inside `startBulkJob`
+    reaches both doors; one added to the route alone does not reach Claude.
+  - **`recentPayloadFor`** builds the recent-search payload
+    `saveBulkValuationToRecents` wrote inline, field for field and in the
+    same key order (`test/server-readers.test.js` compares the two byte for
+    byte); the connector files its reports through it too.
 
 - **The example addresses are unsearched buildings near the member
   (2026-11-18, the owner: "the more searches that aren't in our cache the

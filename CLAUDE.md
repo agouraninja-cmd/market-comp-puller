@@ -74,6 +74,9 @@ local brokers are found and an email to each is drafted on `/admin/bov`, the
 owner sends them (nothing reaches a broker unread unless `BOV_AUTOPILOT` is
 on), and the first broker to accept is introduced to the requester by email
 (`bov-desk.js`; bov-desk.md).
+Since 2026-12-03 a Pro member can connect CompNinja to Claude as a custom
+connector: Claude signs in through our own OAuth and calls the `/mcp` tools
+to run and read their reports, off unless `MCP=on` (`mcp.js`; mcp.md).
 The front-end is a single HTML file plus one shared script it depends on at
 runtime, **`valuation.js`** (the value-range math, extracted so the browser
 and the accuracy backtest run one copy of it — see "Non-obvious flows" in
@@ -110,7 +113,9 @@ session that never reads it.
    status outside `getEntitlements(user, reportId)` / `entitlementsFor(req,
    reportId)` (rules in `entitlements.js`, which fail closed). `/api/config`'s
    `pro` block is presentation only. `/api/comps`'s `internal` bypass stays
-   header-only (`x-admin-key`): a cookie must never widen it. [billing.md]
+   header-only (`x-admin-key`): a cookie must never widen it. `/mcp`
+   resolves entitlements with `getEntitlements(user, reportId, false)` and
+   honours neither `x-admin-key` nor the admin cookie. [billing.md, mcp.md]
 2. **Gate and blend at serialization only.** Comp gating (`gateReport`),
    vault and firm blending, the radius blend and `locked_basis` all happen in
    `finishReportForViewer()` (the old `gate()` closure), downstream of the
@@ -146,13 +151,24 @@ session that never reads it.
    their own row, written only on their press of Save, and anything built on
    it later must strip them the same way. `/comps`' loan check holds its
    loan, price and limit in the page's memory alone: no request, no storage.
-   [report-and-valuation.md, vault.md]
+   One server door since 2026-12-03, the Claude connector's
+   `collateral_check` (`/mcp`): a member's own assistant may send a loan,
+   price and LTV limit in that one call, read in memory into
+   `COLLATERAL.summarize` against the range of the report its `report_ref`
+   names (never a range the caller supplies) and dropped: never stored,
+   logged, cached, in analytics or the `mcp_calls` ledger, sent to the model
+   or written to a report, and every stored report the connector serves goes
+   out through `sharedPayloadForReader`. [report-and-valuation.md, vault.md,
+   mcp.md]
 7. **A private comp's address reaches a third party only through our own
    server, and never in a URL** — POST `/api/geocode` (Census behind it) and,
    since 2026-10-09 (the owner's call, for building photos), POST
    `/api/building-photo` (Google Street View behind it). Never Nominatim, never
    a browser-direct call, never in a URL: a photo's URL carries the address
-   sealed (`photo-token.js`). [report-and-valuation.md, maps.md]
+   sealed (`photo-token.js`). Since 2026-12-03 a member's own comps reach
+   their own Claude connector (Anthropic) only when they ticked the consent
+   box, in a tool result and never in a URL, and a firm's comps never do in
+   v1. [report-and-valuation.md, maps.md, mcp.md]
 8. **"Verified" is reserved** for the badge the server awards, and
    `scrubUnearnedVerifiedClaims` stays outermost in `finishReport`. An unknown
    `source_type` normalizes to `estimate`: badges may under-claim provenance,
@@ -170,7 +186,9 @@ session that never reads it.
     `boundaryStyle`; `BULK_SUBJECT_FIELDS` / `TYPE_SUBJECT_FIELDS`; the vault
     page's refusal needles; home-map.js `PERMIT_STAGES` / `tidyCaps` and
     permits-page.js `STAGE_NAMES` / `tidy`; index.html's `houseNumberOf` /
-    `unitDesignatorOf` and building-photo.js's copies). Grep for ⚠ before changing either side.
+    `unitDesignatorOf` and building-photo.js's copies; mcp.js `SOURCE_LABELS` /
+    index.html `SOURCE_TIERS`, `DEFAULT_LOOKBACK` / `RECOMMENDED_LOOKBACK` and
+    `CONFIDENCE_TAGS` + `confidenceSentence` / the hero's own). Grep for ⚠ before changing either side.
 12. **Nothing mails or sweeps on a timer.** The watchlist digest, the trial
     emails and the permit sweep are `ADMIN_KEY`-gated routes driven from
     outside the process. A ledger is marked only after the send, and opening
@@ -480,6 +498,10 @@ so they are trusted config and are never set in production.
 | `BOV_DAILY_SEARCHES` | 20 | broker searches per UTC day (the lead form is public) | bov-desk.md |
 | `OWNER_LOOKUPS_PER_MONTH` | 100 | owner lookups a member may run per UTC month (Pro; each is one billed web search); `0` or `off` switches the feature off | owner-lookup.md |
 | `OWNER_DAILY_SEARCHES` | 150 | owner-lookup searches the whole site may run per UTC day | owner-lookup.md |
+| `MCP` | off | `on` serves the Claude connector (`/mcp`, `/oauth/*`, `/.well-known/oauth-*`); off is today's 404; needs migration 068 and a database (503 `not_ready` otherwise); an unknown value exits at boot | mcp.md |
+| `MCP_COLLATERAL` | on | offers the connector's `collateral_check` (rule 6's one server door); `off` hides and refuses it | mcp.md |
+| `MCP_REPORT_WAIT_SECONDS` | 100 | how long a connector report call waits on its search before answering "running" (the next call joins it); keep it under Claude's tool timeout | mcp.md |
+| `MCP_DAILY_SEARCHES` | 40 | billed searches one member may start through Claude per UTC day; a cached report stays free | mcp.md |
 | `NAV_SHELL` | `rail` | signed-in chrome as a left rail; `bar` is the rollback | app-shell.md |
 | `WARM_TABS` | `all` | build every rail tab the member can see ahead of the click; `one` is the rollback (only the likely next tab); an unknown value exits at boot | app-shell.md |
 | `ADMIN_KEY_IN_URL` | off | `on` lets the seven admin routes that used to take `?key=` take it again (the CSV downloads, `/api/stats`, `/api/admin/submissions`, `/api/corpus-audit`, `/api/accuracy`); the rollback for a forgotten bookmark, not a setting to leave on | billing.md |
@@ -516,6 +538,7 @@ gone. Document a new feature in its area's file, not here.
 | `bov-desk.md` | the BOV desk: finding local brokers for a BOV request, the drafted outreach, sending, the accept link and the introduction, autopilot, `/admin/bov`, migration 065 | `bov-desk.js`, `bov-desk-page.js`, `test/bov-desk*.test.js` |
 | `bov-builder.md` | the Broker section (the rail row that read Pipeline) and the BOV builder at `/bov`: the document, the draft kept in the browser, saving a BOV to the account (migration 067), the requests the page may make, the door from a Pipeline card | `bov-doc.js`, `bov-builder.js`, `bov-page.js`, `test/bov-doc.test.js`, `test/bov-page.test.js`, `test/bov-run.test.js` |
 | `owner-lookup.md` | finding a commercial property's owner by web search (`/api/owner-lookup`), its monthly allowance, a member's own contacts (`/api/account/contacts`), a contact's phone and source, the legal review, migration 066 | `owner-lookup.js`, `org-contacts.js`, `test/owner-lookup*.test.js` |
+| `mcp.md` | the Claude connector: `/mcp` and its six tools, OAuth (`/oauth/*`, `/.well-known/oauth-*`), tokens, Connected apps, private comps and the consent box, the collateral tool's rule 6 door, the spend caps, migration 068 | `mcp.js`, `mcp-oauth.js`, `mcp-consent-page.js`, `migrations/068-mcp-connector.sql`, `test/mcp*.test.js` |
 | `firms.md` | firms: membership, shelf, buildings, sheets, leases, contacts, messaging doors, Messages' Reports view, auto-share, the shared vault, seats, shop kinds | `org-*.js`, `buildings-page.js`, `messaging.js`, `messages-page.js`, `report-inbox.js` |
 | `workspace.md` | the signed-in Home (`/desk`): Home as one map and its layer switch, layout history, one-paint fill, `DESK_BOOT`, `AUTH_BOOT`, `pagePath`, index.html's script served as `/app.<hash>.js` (`app-page.js`) | `index.html`, `home-map.js`, `app-page.js`, desk tests |
 | `app-shell.md` | the `NAV_SHELL` rail, the signed-in header on server-rendered pages, nav parity with `index.html`, the shared button and tabs (`components.js`), instant tab switching (prerendered tabs, `/api/visit`), the security headers on every response (`security-headers.js`), stopping and crashing without dropping requests (`graceful-shutdown.js`) | `theme.js`, `components.js`, `instant-nav.js`, `security-headers.js`, `graceful-shutdown.js`, nav tests |

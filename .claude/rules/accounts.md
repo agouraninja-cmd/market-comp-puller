@@ -123,6 +123,30 @@ paths:
   `test/google-auth-routes.test.js` runs the entire flow against a stub) —
   not a secret, but it decides where that exchange is posted, so treat it as
   trusted config and never set it in production.
+  **The connector's way back (2026-12-03; mcp.md).** "Continue with
+  Google" on the Claude connector's sign-in page links
+  `/auth/google?next=/oauth/authorize?...`, because the callback otherwise
+  always lands on `/` and `EMAILVERIFY.safeNext` allows only `/r/<id>`.
+  With `MCP=on` and a `next` that `MCPOAUTH.safeResumePath` accepts (our own
+  `/oauth/authorize?` and nothing else: no scheme, host, backslash, control
+  character or fragment, at most 2 KB), `/auth/google` sets
+  **`cn_oauth_resume`** beside `cn_gstate`: httpOnly, `SameSite=Lax` (it
+  must ride the top-level GET back from Google), 600 seconds, holding that
+  path. The callback reads it once, checks it again (a cookie is the
+  browser's), clears it on EVERY exit including `fail()`, and on success
+  redirects there instead of `/`. A plain sign-in clears one left over from
+  an abandoned connector flow, and with `MCP` off a resume cookie is never
+  set or honoured. Named in the privacy policy's cookie list beside
+  `cn_gstate`; keep the two in step. Tests: the last two blocks of
+  `test/google-auth-routes.test.js`.
+  **A password reset and the Google take-back also disconnect Claude.**
+  `deleteSessionsForUser` calls `revokeMcpGrantsForUser` before it deletes
+  the sessions: every connector consent and token the account holds is
+  revoked, whether or not `MCP` is on, so "whoever else held this account is
+  out" covers a connector somebody else consented to. It never throws (it
+  must not fail the reset) and is silent when migration 068 has not run.
+  Account deletion revokes them by cascade. `test/mcp-run.test.js` pins the
+  reset.
 
 ## Architecture
 

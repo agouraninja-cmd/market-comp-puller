@@ -309,7 +309,12 @@ paths:
     another. **A third caller since 2026-11-14:** `/comps`' loan check reads
     a loan against a comp set's own low, median and high with the same two
     functions (`whose: "this set's"`; vault.md), so a change to a sentence
-    here changes it in three places at once, which is the point. `renderCollateralCard` keeps only what the report alone knows:
+    here changes it in three places at once, which is the point. **A fourth
+    since 2026-12-03:** the Claude connector's `collateral_check` (mcp.md),
+    with the default `whose`, reading a loan against the named report's
+    Low / Likely / High as `BULK.valueFromReport` gives them, and against the
+    comps alone beside it when the building's own sale is weighed in, as
+    this card does. `renderCollateralCard` keeps only what the report alone knows:
     its money format (a report can be in another currency), the colour a
     tone maps to, and the prompts for a box nobody has typed a figure into.
   - **Lesser of price and value.** With a purchase price the basis of each
@@ -355,6 +360,13 @@ paths:
     `/api/share`'s `delete safeMeta.assumptions.debt` covers them, they ride
     the portfolio like the other loan terms, and they never reach
     `/api/comps`. A test fails if `commitCollateral` writes anywhere else.
+    **The one server exception is the Claude connector** (mcp.md,
+    never-break rule 6): `collateral_check` takes a loan, price and limit
+    from the member's own assistant, computes with the same `summarize` /
+    `describe` in memory, and keeps nothing; the range it reads is the named
+    report's own, so it quotes the hero's figures, never a fourth. A stored
+    report it reads passes `sharedPayloadForReader` first, so this card's
+    saved `debt` never leaves through it.
   - **Print and exports.** With no loan and no price the card is
     `no-print no-capture` (its boxes are no-print, so it would be an empty
     shell). `renderCollateralCard` returns whether it prints, and the
@@ -1153,9 +1165,17 @@ and exporting each slide to PNG (a PowerShell one-liner, no dependency).
      away"): its subject is in Dallas and its comps in Grand Prairie and
      Arlington. Left as it is; moving the sample is the owner's call.
    - Not done: the grade in the Excel and PowerPoint exports, the
-     Collateral Check, bulk rows and `/admin`'s accuracy card. Tests:
+     Collateral Check and `/admin`'s accuracy card. **Bulk rows, half done
+     (2026-12-03):** `BULK.valueFromReport` returns `confidence`, the same
+     `confidenceGrade` over the row's sale comps with the very options its
+     value was weighed with, and null where the hero draws none (the
+     building's own sale weighed in at any weight, leases only, net lease,
+     outside Industrial, Office and Retail); the Claude connector reads it
+     (mcp.md). The `/bulk` page neither shows nor stores it yet. Tests:
      `test/valuation.test.js` (the rule), `test/index-html.test.js` (the
-     words and the wiring), `test/comp-gate.test.js` (the mirror).
+     words and the wiring), `test/comp-gate.test.js` (the mirror),
+     `test/bulk.test.js` (a row's grade) and `test/mcp.test.js` (null
+     whenever the building's own sale is weighed in).
 
 3. **All valuation math is client-side; the model only supplies market
    figures.** (Since 2026-11-27 the comps' range below is blended with the

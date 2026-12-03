@@ -8006,10 +8006,18 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
   // over restated figures it needs a name of its own: "median at your size"
   // where the size restatement ran (with or without the age one), "adjusted
   // median" where only older comps were raised for age.
+  // Since 2026-12-03 an Industrial, Office or Retail Likely is not a median at
+  // all but the middle of the comps (the mean of the weighted 30th-70th
+  // percentiles, valuation.js LIKELY_MIDDLE), and `band.middle` says so: the
+  // same three names with "middle" in place of "median".
   function restatedMedianLabel(band, excel) {
-    if (!band || !band.restated) return excel ? "Comp median $/SF" : "comp median";
-    if (band.sized) return excel ? "Median $/SF at your size" : "median at your size";
-    return excel ? "Adjusted median $/SF" : "adjusted median";
+    const mid = !!(band && band.middle);
+    if (!band || !band.restated) {
+      if (mid) return excel ? "Middle of the comps $/SF" : "middle of the comps";
+      return excel ? "Comp median $/SF" : "comp median";
+    }
+    if (band.sized) return mid ? (excel ? "Middle $/SF at your size" : "middle at your size") : (excel ? "Median $/SF at your size" : "median at your size");
+    return mid ? (excel ? "Adjusted middle $/SF" : "adjusted middle") : (excel ? "Adjusted median $/SF" : "adjusted median");
   }
 
   // The legend's name for the adj mark, from the adjustments this report
@@ -8548,11 +8556,13 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     // band was taken over restated figures (at the subject's size, or an older
     // comp raised toward its vintage), both compare a comp's COUNTED $/SF
     // against it instead of its displayed one (see renderCompScatter).
-    // `sized` / `aged` say which, for the words.
+    // `sized` / `aged` say which, for the words. `middle` is true when Likely
+    // is the middle of the comps rather than their median (valuation.js
+    // LIKELY_MIDDLE), so its label can say which.
     const psfBand = val
       ? { low: val.psfLow, mid: val.psfMid, high: val.psfHigh, trimmed: val.trimmed,
           restated: val.sizeRestated > 0 || val.ageRestated > 0,
-          sized: val.sizeRestated > 0, aged: val.ageRestated > 0 }
+          sized: val.sizeRestated > 0, aged: val.ageRestated > 0, middle: !!val.middle }
       : null;
     currentPsfBand = psfBand;
     // The trust line is in two halves, and the split is the point.

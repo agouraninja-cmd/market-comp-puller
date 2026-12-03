@@ -99,6 +99,50 @@ test("the band is the middle 70%: wider than the quartiles, narrower than the fu
   assert.ok(freak.high < 120, "a trophy sale must not become the High, got " + freak.high);
 });
 
+// --- 2026-12-03: a commercial Likely is the middle of the comps ------------
+// The mean of the weighted 30th-70th percentiles instead of the one comp at
+// the median (valuation.js, LIKELY_MIDDLE). Low and High do not move.
+
+test("likelyPcts makes Likely the mean of those percentiles and leaves Low and High alone", () => {
+  // Five equal comps sit at the 10th, 30th, 50th, 70th and 90th percentiles.
+  const vals = [100, 105, 110, 150, 160];
+  const median = V.robustPpsfRange(vals);
+  const middle = V.robustPpsfRange(vals, { likelyPcts: V.LIKELY_MIDDLE_PCTS });
+  assert.equal(median.mid, 110);
+  // (105 + 107.5 + 110 + 130 + 150) / 5: the two dearer comps are heard.
+  assert.ok(Math.abs(middle.mid - 120.5) < 1e-9, "got " + middle.mid);
+  assert.equal(middle.low, median.low);
+  assert.equal(middle.high, median.high);
+  assert.ok(middle.mid >= middle.low && middle.mid <= middle.high);
+  // Two comps: their midpoint, as the median was. Symmetric comps: no change.
+  assert.equal(V.robustPpsfRange([100, 200], { likelyPcts: V.LIKELY_MIDDLE_PCTS }).mid, 150);
+  assert.equal(V.robustPpsfRange([90, 100, 110, 120, 130], { likelyPcts: V.LIKELY_MIDDLE_PCTS }).mid, 110);
+  // An empty or missing list is the median.
+  assert.equal(V.robustPpsfRange(vals, { likelyPcts: [] }).mid, 110);
+});
+
+test("Industrial, Office and Retail take the middle; houses, apartments and land keep the median", () => {
+  assert.deepEqual(V.LIKELY_MIDDLE_PCTS, [0.3, 0.4, 0.5, 0.6, 0.7]);
+  for (const t of ["Industrial", "Office", "Retail"]) assert.equal(V.likelyMiddleFor(t), true, t);
+  for (const t of ["Residential", "Multifamily", "Land", "", undefined, "toString", "constructor"]) {
+    assert.equal(V.likelyMiddleFor(t), false, String(t));
+  }
+  // The same five comps, the subject their size, dated today: nothing is
+  // restated, so the only difference is the statistic.
+  const comps = [100, 105, 110, 150, 160].map((p, i) => comp({
+    address: i + " Main St", price_per_sqft: p, size_sqft: 20000, date: "2026-07-01", source_type: "public_record",
+  }));
+  const opts = { subjectSF: 20000, asOf: AS_OF };
+  const office = V.valueFromComps(comps, Object.assign({ propertyType: "Office" }, opts));
+  const house = V.valueFromComps(comps, Object.assign({ propertyType: "Residential" }, opts));
+  assert.equal(office.middle, true);
+  assert.equal(house.middle, false);
+  assert.ok(Math.abs(office.psfMid - 120.5) < 1e-9, "got " + office.psfMid);
+  assert.equal(house.psfMid, 110);
+  assert.equal(office.psfLow, house.psfLow);
+  assert.equal(office.psfHigh, house.psfHigh);
+});
+
 test("compAgeYears is zero for a same-day comp and capped at five years", () => {
   assert.equal(V.compAgeYears(comp({ date: "2026-07-01" }), AS_OF), 0);
   assert.equal(V.compAgeYears(comp({ date: "2010-01-01" }), AS_OF), 5);

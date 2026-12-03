@@ -4258,7 +4258,7 @@ test("under a size-restated band the ticks and the outlier chip both read the co
   // Raw ticks under a restated band put the whole tint past the last comp on
   // the sample report (74,000 SF subject, every comp larger). The scatter and
   // the chip are a pair, so they switch together, off one flag.
-  assert.match(html, /trimmed: val\.trimmed,\s*restated: val\.sizeRestated > 0 \|\| val\.ageRestated > 0,\s*sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0 \}/);
+  assert.match(html, /trimmed: val\.trimmed,\s*restated: val\.sizeRestated > 0 \|\| val\.ageRestated > 0,\s*sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0, middle: !!val\.middle \}/);
   assert.match(html, /const restatedTicks = psfBand && psfBand\.restated\s*\? saleComps\.map\(\(x\) => \(countedPsf\(x\.comp, \{/);
   // The ticks are counted with the year valueFromComps was handed, or an
   // aged band would sit over unaged ticks.
@@ -4313,6 +4313,15 @@ test("a restated Likely is labelled as the median at your size, on screen and in
   assert.equal(label({ restated: false }, true), "Comp median $/SF");
   assert.equal(label({ restated: true, sized: true }, true), "Median $/SF at your size");
   assert.equal(label({ restated: true, sized: false, aged: true }, true), "Adjusted median $/SF");
+  // Since 2026-12-03 a commercial Likely is the middle of the comps, not their
+  // median (valuation.js LIKELY_MIDDLE), and the band says so.
+  assert.equal(label({ restated: false, middle: true }), "middle of the comps");
+  assert.equal(label({ restated: true, sized: true, middle: true }), "middle at your size");
+  assert.equal(label({ restated: true, sized: false, aged: true, middle: true }), "adjusted middle");
+  assert.equal(label({ restated: false, middle: true }, true), "Middle of the comps $/SF");
+  assert.equal(label({ restated: true, sized: true, middle: true }, true), "Middle $/SF at your size");
+  assert.equal(label({ restated: true, sized: false, aged: true, middle: true }, true), "Adjusted middle $/SF");
+  assert.match(html, /sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0, middle: !!val\.middle \}/);
   assert.match(html, /setPpsf\("ownerMidPpsf", "at " \+ ppsf0\(rr\.mid\) \+ "\/SF · " \+ restatedMedianLabel\(psfBand\)\);/);
   assert.match(html, /\[restatedMedianLabel\(currentPsfBand, true\), xlsxMoney\(lastValuation\.median_psf\)\]/);
   // The portfolio snapshot posted to the server keeps exactly its four fields.

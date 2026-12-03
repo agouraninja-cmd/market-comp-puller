@@ -1048,6 +1048,43 @@ and exporting each slide to PNG (a PowerShell one-liner, no dependency).
    Pictures (the sample report with its subject marked built in 2024, before
    and after) were taken on the stand-in server, desktop and phone.
 
+3l. **A commercial Likely is the middle of the comps, not the one comp at
+   the median (2026-12-03; the owner: "Improve the accuracy of the market
+   comp pour as much as you can", the night before a lender meeting).**
+   `robustPpsfRange(vals, { likelyPcts })` makes Likely the mean of the
+   weighted 30th, 40th, 50th, 60th and 70th percentiles
+   (`LIKELY_MIDDLE_PCTS`), and `valueFromComps` passes them for Industrial,
+   Office and Retail only (`LIKELY_MIDDLE`, `likelyMiddleFor`). Low and High
+   are the same 15th and 85th as before (3h). `valuation.js`'s comment above
+   `LIKELY_MIDDLE_PCTS` is the specification and holds the measurements.
+   - **Why.** A commercial report values off three to eight sale comps, and
+     with so few the weighted median is one comp's figure: the comps either
+     side of it count for nothing. The middle of the comps listens to the
+     middle few and still ignores the cheapest and dearest.
+   - **Measured** on the truth test's comps-only score, replayed over three
+     sets of saved reports of the 45 sold buildings, and in the accuracy lab
+     (corpus.md has both). Houses keep the median: the lab moved them the
+     wrong way, which is the size and age restatements' rule too.
+   - **It is named "middle", never "median".** `valueFromComps` returns
+     `middle: true`, the hero's band carries it (`psfBand.middle`) and
+     `restatedMedianLabel` reads "middle of the comps", "middle at your size"
+     or "adjusted middle" (the Excel label follows), because the table's
+     footer still prints the plain median of the $/SF column and a Likely
+     called a median that is not one would put two "medians" on one report.
+     The home page's sample reads "middle at your size" and "Weighted middle
+     of 5 sale comps"; its three figures did not move (the old median and
+     the new middle both round to $219/SF there). `lastValuation.median_psf`
+     keeps its key: it is posted as the portfolio snapshot.
+   - **Nothing else had to move.** The cap-rate band (`capRateBand`), the
+     lease rent range and the per-unit and per-acre bases keep the median.
+     `compWeight` is untouched (the ⚠ pair with comp-gate.js did not move)
+     and a locked report's `basisRow` already carries everything, so a free
+     report's range still matches Pro. Bulk rows, building sheets, the
+     backtest and `/admin`'s accuracy card follow through `valueFromComps`. A
+     saved property's value can step the next time it is refreshed.
+     `scripts/accuracy-lab.js --only "likely ="` re-measures it (the median
+     back, the middle for houses too, and six other statistics).
+
 3. **All valuation math is client-side; the model only supplies market
    figures.** (Since 2026-11-27 the comps' range below is blended with the
    building's own recent sale when the report holds a vetted one: the note at

@@ -76,8 +76,12 @@
   // the center of its weight span on the cumulative scale, with linear
   // interpolation between neighbors, so equal weights reproduce the familiar
   // evenly-spaced percentile positions.
+  //
+  // `opts.likelyPcts` (2026-12-03) makes Likely the mean of those weighted
+  // percentiles instead of the 50th alone: LIKELY_MIDDLE below, the
+  // commercial types only. Low and High are the same either way.
   var BAND_LOW_PCT = 0.15, BAND_HIGH_PCT = 0.85;
-  function robustPpsfRange(vals) {
+  function robustPpsfRange(vals, opts) {
     const items = vals
       .map((x) => (typeof x === "number" ? { v: x, w: 1 } : x))
       .sort((a, b) => a.v - b.v);
@@ -93,8 +97,49 @@
       const t = (p - pos[i]) / (pos[i + 1] - pos[i]);
       return items[i].v + t * (items[i + 1].v - items[i].v);
     };
-    if (n >= 4) return { low: q(BAND_LOW_PCT), mid: q(0.5), high: q(BAND_HIGH_PCT), trimmed: true };
-    return { low: items[0].v, mid: q(0.5), high: items[n - 1].v, trimmed: false };
+    const pcts = opts && Array.isArray(opts.likelyPcts) && opts.likelyPcts.length ? opts.likelyPcts : null;
+    const mid = pcts ? pcts.reduce((sum, p) => sum + q(p), 0) / pcts.length : q(0.5);
+    if (n >= 4) return { low: q(BAND_LOW_PCT), mid, high: q(BAND_HIGH_PCT), trimmed: true };
+    return { low: items[0].v, mid, high: items[n - 1].v, trimmed: false };
+  }
+
+  // Likely, for a commercial building, is the MIDDLE of the comps and not
+  // the one comp at the median (2026-12-03; the owner: "Improve the accuracy
+  // of the market comp pour as much as you can").
+  //
+  // A commercial report values off three to eight sale comps, and with so
+  // few the weighted median is ONE comp's figure, or a straight line between
+  // two: move that one comp and Likely moves with it, while the comps either
+  // side of it, which say nearly as much about the building, count for
+  // nothing. The mean of the weighted 30th, 40th, 50th, 60th and 70th
+  // percentiles listens to the middle few instead. It is still a robust
+  // figure: the cheapest and dearest comps (below the 30th and above the
+  // 70th) move it no more than they moved the median, and it always sits
+  // inside Low to High. With two comps it is their midpoint, as the median
+  // was; with three it leans a little toward the side the comps run further.
+  //
+  // MEASURED two ways, before shipping:
+  //   - The truth test (scripts/truth-test.js), the comps-only score on the
+  //     45 sold buildings, replayed over the saved reports of three separate
+  //     searches of the set (the reports the server held in its cache on
+  //     2026-12-03, a fresh pass that night and a pass under a prompt
+  //     experiment; .claude/rules/corpus.md has the figures).
+  //   - The accuracy lab (scripts/accuracy-lab.js) on the corpus export of
+  //     2026-12-03, hold-one-out over 272 sales: -1.1 points of median miss
+  //     over all of them, the interval from resampling whole markets
+  //     straddling zero (-2.2 to +1.0), Office -1.5 and Industrial -0.3. On
+  //     194 HOUSES it moved the median the wrong way (+0.4), so houses keep
+  //     the median, which is the size and age restatements' rule as well.
+  // Tried beside it and not chosen: the trimean, the mean of the 20th-80th
+  // and 10th-90th, the mean of the quartiles and the median, the weighted
+  // mean and the geometric mean. Several of them scored as well on the truth
+  // test; only this one was ahead in the lab too.
+  // Multifamily and Land are quoted per unit and per acre (a custom
+  // readValue) and are left alone, as the restatements leave them.
+  var LIKELY_MIDDLE_PCTS = [0.3, 0.4, 0.5, 0.6, 0.7];
+  var LIKELY_MIDDLE = { Industrial: true, Office: true, Retail: true };
+  function likelyMiddleFor(propType) {
+    return Object.prototype.hasOwnProperty.call(LIKELY_MIDDLE, propType) && LIKELY_MIDDLE[propType] === true;
   }
 
   // Display rounding for TOTAL dollar figures. "$926,987" projects a precision
@@ -523,6 +568,9 @@
     if (!items.length) return null;
 
     let sizeRestated = 0, ageRestated = 0;
+    // Likely is the middle of the comps for a commercial $/SF report
+    // (LIKELY_MIDDLE), the weighted median for everything else.
+    const middle = perSF && likelyMiddleFor(o.propertyType);
     const rr = robustPpsfRange(items.map((x) => {
       const sizeF = perSF ? sizeRestateFactor(numericValue(x.comp.size_sqft), sizeMid, o.propertyType) : 1;
       if (sizeF !== 1) sizeRestated += 1;
@@ -537,7 +585,7 @@
           subjectConstruction: o.subjectConstruction,
         }),
       };
-    }));
+    }), middle ? { likelyPcts: LIKELY_MIDDLE_PCTS } : null);
 
     return {
       psfLow: rr.low, psfMid: rr.mid, psfHigh: rr.high,
@@ -551,6 +599,9 @@
       // restated at the subject's size, and at its vintage.
       sizeRestated,
       ageRestated,
+      // True when Likely is the middle of the comps (LIKELY_MIDDLE) rather
+      // than their weighted median, so a caller can name it truthfully.
+      middle,
     };
   }
 
@@ -1905,7 +1956,7 @@
     isNetLease, NET_LEASE_TYPES, NET_LEASE_CENTER_TYPE,
     capRateOf, capRateBand, netLeaseValue, impliedCapRate,
     CAP_RATE_MIN, CAP_RATE_MAX, CAP_BAND_MIN_COMPS,
-    numericValue, salePsfOf, robustPpsfRange, BAND_LOW_PCT, BAND_HIGH_PCT, heroRound,
+    numericValue, salePsfOf, robustPpsfRange, BAND_LOW_PCT, BAND_HIGH_PCT, LIKELY_MIDDLE, LIKELY_MIDDLE_PCTS, likelyMiddleFor, heroRound,
     TIER_WEIGHT, tierOf, compDateMs, isOnMarket, compAgeYears, yearOf, distanceMiles, distanceHalfLifeMiles,
     defaultFreePassMiles, constructionMismatch, CONSTRUCTION_MISMATCH,
     parseRadiusMiles, radiusClaimContradicted, RADIUS_CLAIM_SLACK,

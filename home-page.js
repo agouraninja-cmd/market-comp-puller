@@ -49,9 +49,11 @@
 //      $/SF restated at the subject's size (sizeRestateFactor, since
 //      2026-11-15: a commercial building bigger than the subject counts a
 //      little higher, a smaller one a little lower), weighted by its source
-//      tier and age (compWeight), the WEIGHTED 15th, 50th and 85th percentile
-//      of those figures (the middle 70%; the quartiles until 2026-11-16),
-//      then heroRound to the nearest $25,000. Not the plain median and not the cheapest and dearest comp,
+//      tier and age (compWeight), the WEIGHTED 15th and 85th percentile of
+//      those figures for Low and High (the middle 70%; the quartiles until
+//      2026-11-16) and the mean of the weighted 30th-70th for Likely (the
+//      middle of the comps; the weighted median until 2026-12-03, which gave
+//      this sample the same figures), then heroRound to the nearest $25,000. Not the plain median and not the cheapest and dearest comp,
 //      which is what this rule claimed until 2026-10-07 while the page showed
 //      figures the product would never have produced. Dated mid-month as
 //      shown, no market trend, and the as-of date does not move the answer.
@@ -82,8 +84,8 @@ const SAMPLE_COMPS = [
   ["10722 Arrow Route", "Dec 25", "19,900", "$214", "p", "Public record"],
   ["12190 6th St", "Nov 25", "26,300", "$204", "li", "Listing"],
 ];
-// The weighted median is $219 while the plain median of the five is $218:
-// the newer, better-sourced comps above it pull it up a dollar. Each comp
+// Likely, the weighted middle of the five, is $219 while their plain median
+// is $218: the newer, better-sourced comps above it pull it up a dollar. Each comp
 // counts at its $/SF restated to 21,600 SF (the 26,300 SF one at $212, not
 // $204), which is why Low is not simply the fourth comp's figure. 4th St was
 // $223 until the restatement shipped; $225 is what keeps every whole-dollar
@@ -224,11 +226,11 @@ main.wrap{max-width:none;padding:0}
 .hmtr.head{padding:9px 24px;background:var(--wash);font-size:var(--text-tiny);font-weight:600;letter-spacing:.07em;
   text-transform:uppercase;color:var(--ink-3);border-top:0}
 .hmtr.med{border-top:2px solid var(--ink);font-weight:600;color:var(--ink)}
-/* The working, beside the median it multiplies. "≈" and not "=": 219 x 21,600
+/* The working, beside the middle figure it multiplies. "≈" and not "=": 219 x 21,600
    is 4,730,400 and the Likely figure is rounded to the nearest $25,000, and a
    visitor who does the sum should find the sign honest (rule 4). */
 .hmtr .hmarith{font-weight:500;color:var(--ink-3)}
-/* "Weighted median of 5 sale comps" runs on into the empty Sold and SF cells
+/* "Weighted middle of 5 sale comps" runs on into the empty Sold and SF cells
    rather than wrapping in the address column at phone width. */
 .hmtr .hmmedlab{grid-column:span 3}
 .hmfoot{background:var(--wash);border-top:1px solid var(--hair);padding:14px 24px;font-size:var(--text-small);
@@ -554,7 +556,7 @@ function renderHomePageBody({ signedIn = false, pricing = {}, photo = "", photoA
     `<div class="hmrcell"><div class="hmlab">Low</div><div class="hmfig">${SAMPLE_RANGE.low.value}</div>` +
     `<div class="hmpsf">at ${SAMPLE_RANGE.low.psf}/SF</div></div>` +
     `<div class="hmrcell mid"><div class="hmlab">Likely</div><div class="hmfig">${SAMPLE_RANGE.mid.value}</div>` +
-    `<div class="hmpsf">at ${SAMPLE_RANGE.mid.psf}/SF &middot; comp median</div></div>` +
+    `<div class="hmpsf">at ${SAMPLE_RANGE.mid.psf}/SF &middot; middle at your size</div></div>` +
     `<div class="hmrcell"><div class="hmlab">High</div><div class="hmfig">${SAMPLE_RANGE.high.value}</div>` +
     `<div class="hmpsf">at ${SAMPLE_RANGE.high.psf}/SF</div></div>` +
     `</div>` +
@@ -568,7 +570,7 @@ function renderHomePageBody({ signedIn = false, pricing = {}, photo = "", photoA
     `<div class="hmscroll"><div class="hmtable">` +
     `<div class="hmtr head"><span>Address</span><span>Sold</span><span>SF</span><span>$/SF</span><span>Source</span></div>` +
     compRows +
-    `<div class="hmtr med"><span class="hmmedlab">Weighted median of 5 sale comps</span>` +
+    `<div class="hmtr med"><span class="hmmedlab">Weighted middle of 5 sale comps</span>` +
     `<span>${SAMPLE_RANGE.mid.psf}</span><span class="hmarith">&times; ${SAMPLE_SIZE_SQFT} SF &asymp; ${SAMPLE_RANGE.mid.value}</span></div>` +
     `</div></div></div>` +
     `<div class="hmfoot">Each comp is restated at this building&#39;s size; newer, better-sourced ones weigh ` +

@@ -148,8 +148,9 @@ function patchedValuation(patches) {
 const SRC = {
   recency: "if (age !== null) w *= Math.pow(0.5, age / 2);",
   size: "if (octaves > 1) w *= Math.pow(0.5, octaves - 1);",
-  band: "if (n >= 4) return { low: q(BAND_LOW_PCT), mid: q(0.5), high: q(BAND_HIGH_PCT), trimmed: true };",
-  thin: "return { low: items[0].v, mid: q(0.5), high: items[n - 1].v, trimmed: false };",
+  band: "if (n >= 4) return { low: q(BAND_LOW_PCT), mid, high: q(BAND_HIGH_PCT), trimmed: true };",
+  mid: "const mid = pcts ? pcts.reduce((sum, p) => sum + q(p), 0) / pcts.length : q(0.5);",
+  middleTypes: "var LIKELY_MIDDLE = { Industrial: true, Office: true, Retail: true };",
   floor: "return Math.max(0.15, w);",
   tiers: "listing: 0.85, news: 0.7, estimate: 0.5",
   elasticity: "var SIZE_ELASTICITY = { Industrial: -0.2, Office: -0.2, Retail: -0.2 };",
@@ -295,20 +296,29 @@ add({
 
 [[0.25, 0.75], [0.2, 0.8], [0.1, 0.9]].forEach(([lo, hi]) => add({
   name: "band " + lo * 100 + "th-" + hi * 100 + "th pct (now 15-85)", group: "band",
-  patches: [[SRC.band, "if (n >= 4) return { low: q(" + lo + "), mid: q(0.5), high: q(" + hi + "), trimmed: true };"]],
+  patches: [[SRC.band, "if (n >= 4) return { low: q(" + lo + "), mid, high: q(" + hi + "), trimmed: true };"]],
 }));
 
 const MID = {
   "geometric mean": "Math.exp(items.reduce((s, x) => s + x.w * Math.log(x.v), 0) / total)",
   "trimean (Q1 + 2 x median + Q3) / 4": "(q(0.25) + 2 * q(0.5) + q(0.75)) / 4",
   "mean of the 30th-70th pct": "(q(0.3) + q(0.4) + q(0.5) + q(0.6) + q(0.7)) / 5",
+  "mean of the 20th-80th pct": "(q(0.2) + q(0.3) + q(0.4) + q(0.5) + q(0.6) + q(0.7) + q(0.8)) / 7",
+  "mean of the 10th-90th pct": "(q(0.1) + q(0.2) + q(0.3) + q(0.4) + q(0.5) + q(0.6) + q(0.7) + q(0.8) + q(0.9)) / 9",
+  "mean of Q1, median and Q3": "(q(0.25) + q(0.5) + q(0.75)) / 3",
+  "weighted mean": "items.reduce((s, x) => s + x.w * x.v, 0) / total",
 };
+// Likely since 2026-12-03 (valuation.js, LIKELY_MIDDLE): the mean of the
+// weighted 30th-70th percentiles for Industrial, Office and Retail, the
+// weighted median for every other type. The first two variants measure that
+// change itself; the rest put one statistic on EVERY type.
+add({ name: "likely = the median for every type (as before 2026-12-03)", group: "mid",
+  patches: [[SRC.middleTypes, "var LIKELY_MIDDLE = {};"]] });
+add({ name: "likely = the 30th-70th middle for houses too", group: "mid",
+  patches: [[SRC.middleTypes, "var LIKELY_MIDDLE = { Industrial: true, Office: true, Retail: true, Residential: true };"]] });
 Object.keys(MID).forEach((k) => add({
-  name: "likely = " + k + " (now the median)", group: "mid",
-  patches: [
-    [SRC.band, "if (n >= 4) return { low: q(BAND_LOW_PCT), mid: " + MID[k] + ", high: q(BAND_HIGH_PCT), trimmed: true };"],
-    [SRC.thin, "return { low: items[0].v, mid: " + MID[k] + ", high: items[n - 1].v, trimmed: false };"],
-  ],
+  name: "likely = " + k + ", every type (now the 30th-70th middle commercial, median houses)", group: "mid",
+  patches: [[SRC.mid, "const mid = " + MID[k] + ";"]],
 }));
 
 add({ name: "listing weight 0.6 (now 0.85)", group: "tier",

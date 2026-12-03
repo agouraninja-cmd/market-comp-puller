@@ -127,7 +127,13 @@
   //         closer on 20 buildings and further on 11;
   //       a fresh pass that night under a prompt experiment: 37.5% ->
   //         36.8%, closer on 20 and further on 9;
-  //       (.claude/rules/corpus.md has these and any later pass).
+  //       a fresh control pass after it: 36.9% -> 36.1%, median on the
+  //         confirmed sales 25.7% -> 24.3%, closer on 23 and further on 13.
+  //     Closer on 63 and further on 33 in all. What it costs: a building
+  //     the median happened to land within 10% of can drift past it (within
+  //     10% fell by a building or two on each set) while the far misses
+  //     come in (over 50% fell on two sets of three). .claude/rules/corpus.md
+  //     has the full table.
   //   - The accuracy lab (scripts/accuracy-lab.js) on the corpus export of
   //     2026-12-03, hold-one-out over 272 sales: putting the median back
   //     costs 1.5 points of median miss over all of them (the interval from

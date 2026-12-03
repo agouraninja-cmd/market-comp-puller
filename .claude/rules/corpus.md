@@ -477,11 +477,26 @@ paths:
     | a fresh pass, `comparability` prompt | 2026-11-03 | 30.6% | 24.3% | 35.2% | 31% | 29% | -9.8% |
     | | main 2026-12-03 | 27.4% | 24.7% | 37.5% | 27% | 49% | -12.4% |
     | | + middle | 27.4% | 24.9% | 36.8% | 29% | 49% | -10.5% |
+    | a fresh control pass | 2026-11-03 | 30.6% | 24.5% | 35.6% | 31% | 44% | -0.5% |
+    | | main 2026-12-03 | 27.3% | 25.7% | 36.9% | 27% | 51% | -4.6% |
+    | | + middle | 27.3% | 24.3% | 36.1% | 31% | 51% | -2.6% |
 
-    Read: the typical miss is about where it was thirty days ago; the range
-    now holds the sold price about half the time where it held it under a
-    third (the 15th-85th band, 2026-11-16); the middle of the comps was
-    closer than the median on 20 and 20 buildings and further on 11 and 9.
+    Read: the typical miss is about where it was thirty days ago (the
+    median the same on one set and three points better on two, the capped
+    mean within a point and a half either way); the range now holds the
+    sold price about half the time where it held it a third (the 15th-85th
+    band, 2026-11-16); the middle of
+    the comps was closer than the median on 20, 20 and 23 buildings and
+    further on 11, 9 and 13, while within 10% fell by a building or two on
+    each set.
+    **The `comparability` prompt experiment did not win** and was not
+    shipped: against the control pass, the same code scoring both, it was
+    closer on 19 and further on 18, with fewer sale comps a report (4.2
+    against 4.7) and the reports leaning low (bias -10.5% against -2.6%);
+    as run, `--compare` read 17 closer and 24 further, capped mean 36.1% ->
+    37.5%. One pass of each, so a coin flip at best; it stays in
+    `PROMPT_EXPERIMENTS` for a second pass if anyone wants one, and should be
+    deleted otherwise.
     The backtest's harness with only the math swapped, over the corpus
     export of 2026-12-03 (272 held-out sales, 73 of them Industrial, Office
     or Retail), moves much further, because its comps are not a search's:

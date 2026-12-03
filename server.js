@@ -2276,53 +2276,60 @@ async function getSessionUser(req) {
       const ctx = REQUEST_CONTEXT.getStore();
       if (ctx) ctx.userId = user.id;
     }
-    return user ? {
-      id: user.id,
-      email: user.email,
-      name: user.name || "",
-      // The comped-tester flag. Narrowing this object is deliberate (it is what
-      // stops a password hash reaching a caller), which means a new entitlement
-      // input has to be added HERE or it never reaches computeEntitlements at
-      // all — the feature would be silently inert with nothing failing.
-      // Boolean() so a missing column (deploy-then-migrate) reads as false.
-      pro_tester: Boolean(user.pro_tester),
-      // The per-account vault grant (migration 023). It was missing here for
-      // the first day of its life and the warning above is exactly why that
-      // mattered: the column was set, entitlements read `user.vault_beta`,
-      // and the answer was silently undefined, so a granted broker still saw
-      // no vault and nothing anywhere failed. Caught only by granting it to a
-      // real account and looking. test/routes.test.js now pins the pairing.
-      vault_beta: Boolean(user.vault_beta),
-      // The watchlist-digest opt-out (migration 025). Until the settings
-      // panel this was written only by the email unsubscribe link and read
-      // only by the digest run, which queries users directly — so it never
-      // needed to be here. The panel's toggle reads it off the session user,
-      // and the warning above applies: omit it and the toggle silently
-      // renders "on" for everybody, with nothing failing.
-      digest_optout: Boolean(user.digest_optout),
-      // Short content hash of the profile photo (migration 027). Empty means
-      // no photo. The bytes themselves live in user_avatars so this lookup
-      // never pulls them; presence here is what paints the account circle.
-      avatarRev: String(user.avatar_rev || ""),
-      // When the account was made — the Pro trial's clock (2026-09-25). The
-      // warning at the top of this object applies in full: without this line
-      // trialEndsAt() sees no created_at, fails closed, and every account
-      // reads as off-trial with nothing anywhere failing.
-      created_at: user.created_at || null,
-      // Has this account proven it owns its address (migration 062)? The
-      // warning at the top of this object applies in REVERSE here, which is
-      // the safe way round: every email-keyed read asks
-      // EMAILVERIFY.provenEmail(user), which needs a literal true, so drop
-      // this line and every account stops being recognized by its address
-      // (no shared reports, no firm) rather than every stranger starting to
-      // be. It reads the whole stored row on purpose: verifiedOf tells a
-      // database without the column from an account that has not confirmed
-      // by whether the KEY is there, so findUserById must keep returning
-      // every column (a narrowed select would switch the check off for
-      // everybody, and test/email-verify-run.test.js is what would say so).
-      email_verified: EMAILVERIFY.verifiedOf(user, EMAIL_VERIFICATION),
-    } : null;
+    return narrowSessionUser(user);
   } catch (e) { console.error("User lookup failed:", e.message); return null; }
+}
+// The narrowed user every caller sees (split out of getSessionUser on
+// 2026-12-03 so the connector's token sign-in narrows a row exactly as a
+// session does: one object literal, so a flag cannot reach one door and not
+// the other).
+function narrowSessionUser(user) {
+  return user ? {
+    id: user.id,
+    email: user.email,
+    name: user.name || "",
+    // The comped-tester flag. Narrowing this object is deliberate (it is what
+    // stops a password hash reaching a caller), which means a new entitlement
+    // input has to be added HERE or it never reaches computeEntitlements at
+    // all — the feature would be silently inert with nothing failing.
+    // Boolean() so a missing column (deploy-then-migrate) reads as false.
+    pro_tester: Boolean(user.pro_tester),
+    // The per-account vault grant (migration 023). It was missing here for
+    // the first day of its life and the warning above is exactly why that
+    // mattered: the column was set, entitlements read `user.vault_beta`,
+    // and the answer was silently undefined, so a granted broker still saw
+    // no vault and nothing anywhere failed. Caught only by granting it to a
+    // real account and looking. test/routes.test.js now pins the pairing.
+    vault_beta: Boolean(user.vault_beta),
+    // The watchlist-digest opt-out (migration 025). Until the settings
+    // panel this was written only by the email unsubscribe link and read
+    // only by the digest run, which queries users directly — so it never
+    // needed to be here. The panel's toggle reads it off the session user,
+    // and the warning above applies: omit it and the toggle silently
+    // renders "on" for everybody, with nothing failing.
+    digest_optout: Boolean(user.digest_optout),
+    // Short content hash of the profile photo (migration 027). Empty means
+    // no photo. The bytes themselves live in user_avatars so this lookup
+    // never pulls them; presence here is what paints the account circle.
+    avatarRev: String(user.avatar_rev || ""),
+    // When the account was made — the Pro trial's clock (2026-09-25). The
+    // warning at the top of this object applies in full: without this line
+    // trialEndsAt() sees no created_at, fails closed, and every account
+    // reads as off-trial with nothing anywhere failing.
+    created_at: user.created_at || null,
+    // Has this account proven it owns its address (migration 062)? The
+    // warning at the top of this object applies in REVERSE here, which is
+    // the safe way round: every email-keyed read asks
+    // EMAILVERIFY.provenEmail(user), which needs a literal true, so drop
+    // this line and every account stops being recognized by its address
+    // (no shared reports, no firm) rather than every stranger starting to
+    // be. It reads the whole stored row on purpose: verifiedOf tells a
+    // database without the column from an account that has not confirmed
+    // by whether the KEY is there, so findUserById must keep returning
+    // every column (a narrowed select would switch the check off for
+    // everybody, and test/email-verify-run.test.js is what would say so).
+    email_verified: EMAILVERIFY.verifiedOf(user, EMAIL_VERIFICATION),
+  } : null;
 }
 // Route guard: replies 401 itself; callers bail on null.
 async function requireUser(req, res) {

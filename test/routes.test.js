@@ -2882,16 +2882,24 @@ test("every user flag entitlements reads is carried by getSessionUser", () => {
   assert.ok(reads.length >= 2,
     "expected getEntitlements to read at least pro_tester and vault_beta; found " + JSON.stringify(reads));
 
-  // The object literal getSessionUser returns.
+  // The object literal getSessionUser returns. Since 2026-12-03 it is built by
+  // narrowSessionUser (the connector's token sign-in narrows through it too),
+  // which sits in the same span, so the flags are checked in THAT function
+  // and getSessionUser is checked to call it.
   const start = src.indexOf("async function getSessionUser");
   assert.ok(start >= 0, "getSessionUser should still exist");
   const end = src.indexOf("// Route guard: replies 401 itself", start);
   assert.ok(end > start, "could not bound getSessionUser");
-  const body = src.slice(start, end);
+  const span = src.slice(start, end);
+  const narrowAt = span.indexOf("function narrowSessionUser(user)");
+  assert.ok(narrowAt > 0, "narrowSessionUser should sit between getSessionUser and the route guard");
+  assert.match(span.slice(0, narrowAt), /return narrowSessionUser\(user\);/,
+    "getSessionUser must return the narrowed user, never the whole row");
+  const body = span.slice(narrowAt);
 
   for (const flag of new Set(reads)) {
     assert.match(body, new RegExp("\\b" + flag + ":"),
-      `getEntitlements reads user.${flag}, but getSessionUser does not carry it — ` +
+      `getEntitlements reads user.${flag}, but narrowSessionUser does not carry it — ` +
       "the flag would read as undefined and the feature would be silently inert");
   }
 });

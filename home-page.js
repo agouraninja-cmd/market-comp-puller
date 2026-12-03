@@ -93,7 +93,7 @@ const SAMPLE_COMPS = [
 const SAMPLE_RANGE = {
   low: { value: "$4,550,000", psf: "$211" },
   mid: { value: "$4,725,000", psf: "$219" },
-  high: { value: "$5,000,000", psf: "$231" },
+  high: { value: "$5,000,000", psf: "$232" },
 };
 
 // The vault ledger under "For firms". Three rows, the first badged, because

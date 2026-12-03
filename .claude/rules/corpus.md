@@ -511,5 +511,44 @@ paths:
     refusal and nothing clears it until the process restarts (a known gap,
     not fixed here). A probe search, not the flag, says whether searches
     work.
+  - **Later the same night: what the comps are made of, a listing counted
+    at half, and the confidence grade** (the owner: "try your hardest to
+    improve the raw evaluations methetheds as much as you can without
+    relying on listings and news"; report-and-valuation.md, flow 3m). The
+    three passes' 135 reports, pooled, COMPS ONLY:
+    - **Where the comps came from.** 597 priced sale comps: 388 listings
+      (189 of them still for sale), 171 news, 23 public records or
+      broker-verified. On 58 of the 135 reports the building's true $/SF lay
+      outside every comp's. The three passes agreed with each other far
+      better than with the sale price: the search is consistent and
+      consistently off, so the error is in which comps it finds.
+    - **Tried and not kept**: dropping listings or news outright (too few
+      comps left; worse), weighting by nearness or by size match beyond
+      `compWeight`'s own, the assessed value (39 of 135 reports had one; its
+      ratio to the sale price was too noisy to use, and in California it
+      echoes the last sale), and a lease-income cross-check (lease comps too
+      rare in sale reports).
+    - **Kept: a commercial listing at 0.5** (was 0.85). Against main that
+      morning, the middle (3l) and this together:
+
+      | reports | code | median | capped mean | within 20% | missed by over 50% | bias |
+      |---|---|---|---|---|---|---|
+      | all 135 | main 2026-12-03 | 28.3% | 36.9% | 28.1% | 28.1% | -7.9% |
+      | | now | 28.2% | 35.0% | 31.9% | 23.0% | -4.0% |
+      | 66 clean confirmed sales | main 2026-12-03 | 22.3% | 26.1% | 42.4% | 13.6% | -8.5% |
+      | | now | 21.5% | 24.5% | 47.0% | 10.6% | -7.0% |
+
+      72 reports closer, 48 further, 15 unchanged; the capped mean fell on
+      each pass (36.4 -> 33.8, 37.5 -> 35.7, 36.9 -> 35.4). A modest gain:
+      the median barely moved. The grade below is the bigger change for a
+      lender, because it says WHICH reports to trust.
+    - **The confidence grade's table** is in flow 3m (High 26 reports,
+      median miss 18%, 58% within 20%; Low 72, 34% and 19%).
+    - **A records-first prompt is ready and not run**: `PROMPT_EXPERIMENTS`
+      `records` asks the search to price comps from county recorder,
+      assessor and transfer-tax records first and to use asking prices only
+      when fewer than three closings are found. It needs a deploy (or a
+      search key in the session) before `node scripts/truth-test.js
+      --experiment records` can measure it against a control pass.
   - Tests: `test/truth-test.test.js` (the pure half; requiring the script
     runs nothing).

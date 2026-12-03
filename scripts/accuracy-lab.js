@@ -153,6 +153,7 @@ const SRC = {
   middleTypes: "var LIKELY_MIDDLE = { Industrial: true, Office: true, Retail: true };",
   floor: "return Math.max(0.15, w);",
   tiers: "listing: 0.85, news: 0.7, estimate: 0.5",
+  commercialListing: "var COMMERCIAL_LISTING_WEIGHT = 0.5;",
   elasticity: "var SIZE_ELASTICITY = { Industrial: -0.2, Office: -0.2, Retail: -0.2 };",
   ageRestate: "var AGE_RESTATE = { Industrial: 0.01, Office: 0.01, Retail: 0.01 };",
   ageUpOnly: "if (s == null || c == null || s <= c) return 1;",
@@ -321,10 +322,16 @@ Object.keys(MID).forEach((k) => add({
   patches: [[SRC.mid, "const mid = " + MID[k] + ";"]],
 }));
 
-add({ name: "listing weight 0.6 (now 0.85)", group: "tier",
+// Since 2026-12-03 a listing counts 0.5 in an Industrial, Office or Retail
+// report (COMMERCIAL_LISTING_WEIGHT) and 0.85 everywhere else (TIER_WEIGHT).
+add({ name: "listing weight 0.6 for houses etc. (now 0.85)", group: "tier",
   patches: [[SRC.tiers, "listing: 0.6, news: 0.7, estimate: 0.5"]] });
-add({ name: "listing weight 1.0 (now 0.85)", group: "tier",
+add({ name: "listing weight 1.0 for houses etc. (now 0.85)", group: "tier",
   patches: [[SRC.tiers, "listing: 1, news: 0.7, estimate: 0.5"]] });
+add({ name: "commercial listing weight 0.85 (as before 2026-12-03)", group: "tier",
+  patches: [[SRC.commercialListing, "var COMMERCIAL_LISTING_WEIGHT = 0.85;"]] });
+add({ name: "commercial listing weight 0.3 (now 0.5)", group: "tier",
+  patches: [[SRC.commercialListing, "var COMMERCIAL_LISTING_WEIGHT = 0.3;"]] });
 add({ name: "weight floor 0.05 (now 0.15)", group: "floor",
   patches: [[SRC.floor, "return Math.max(0.05, w);"]] });
 

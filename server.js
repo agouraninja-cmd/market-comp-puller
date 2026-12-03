@@ -12969,6 +12969,172 @@ async function runCompSearch({
 }
 
 // ---------------------------------------------------------------------------
+// The comp report core (2026-12-03), pulled out of POST /api/comps so the
+// Claude connector runs the very same report. The route keeps everything about
+// the REQUEST (password, IP limit, parse, the guest gate, the stream); these
+// keep everything about the REPORT, in the order the route always ran it: the
+// viewer's private rows, the free allowance, the search, the one serialization
+// funnel, then the allowance spent. Refusals are thrown with a `code`
+// ("report_limit" here, "daily_cap" from runCompSearch) for the caller to word.
+// ---------------------------------------------------------------------------
+
+// The cap is a scraper backstop, not a product limit: a paying subscriber must
+// never be told the site is out of searches for the day, and neither must an
+// internal caller. A Pro TRIAL is not exempt (2026-09-25): an account costs
+// nothing to create, so a rotating-address scraper could otherwise sign up for
+// a trial per burst and walk straight past the one backstop this cap exists to
+// be.
+function countsDailyCapFor(ent, internal) {
+  return (!ent.pro || ent.trial === true) && !internal;
+}
+
+// The body's knobs, validated/clamped so arbitrary client values can't reshape
+// the prompt. The caller has already refused a missing address or type.
+function normalizeReportInput(raw, ent, internal) {
+  const { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails } = raw;
+  // The ceiling is also the entitlement's: free tops out at 12 months, Pro
+  // gets the full 120. Clamped rather than rejected so an over-long ask still
+  // returns a report — and because the clamp feeds the cache key, a free
+  // 24-month ask and a free 12-month ask share one entry.
+  const monthsOk = ENT.clampLookback(months, internal ? null : ent);
+  // Default 12 (was 8): more comps = steadier percentiles in the value hero.
+  // The anti-padding prompt rule keeps thin markets honest — the model returns
+  // fewer rather than inventing. Explorer/seed searches stay pinned at 8 (see
+  // /api/explore-market + gen-market-seed.js, which must stay in lockstep with
+  // each other, not with this default).
+  const maxCompsOk = [4, 6, 8, 10, 12].includes(Number(maxComps)) ? Number(maxComps) : 12;
+  const txFocusOk = ["both", "sales", "leases"].includes(String(txFocus)) ? String(txFocus) : "both";
+  const sizeNum = Math.round(Number(subjectSizeSqft));
+  const sizeOk = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.min(20_000_000, sizeNum) : null;
+  const addressOk = String(address).trim();
+  const typeOk = String(type);
+  const noteOk = note ? String(note).trim() : "";
+  const detailsOk = sanitizeSubjectDetails(typeOk, subjectDetails);
+  return {
+    address: addressOk, type: typeOk, note: noteOk, months: monthsOk, maxComps: maxCompsOk,
+    txFocus: txFocusOk, subjectSizeSqft: sizeOk, subjectDetails: detailsOk,
+    // From the RAW address and type, as the route always took it: the free
+    // report tally is stored under this key, and an untrimmed space changes it.
+    reportKey: reportIdFor({ address, type }),
+  };
+}
+
+// One report for one viewer. `user` is the narrowed session user (null for an
+// anonymous or internal caller); `ent` is what getEntitlements decided for it;
+// `input` is normalizeReportInput's. Returns { served, searched, reportKey }:
+// `served` is the viewer's serialized report, `searched` runCompSearch's answer
+// (kind "cache" | "derived" | "fresh", plus the call's spend).
+async function runCompReport({
+  user = null, ent, internal = false, input, skipCache = false, experiment = null,
+  onBilledStart = null, onProgress = null,
+}) {
+  const {
+    address: addressOk, type: typeOk, note: noteOk, months: monthsOk, maxComps: maxCompsOk,
+    txFocus: txFocusOk, subjectSizeSqft: sizeOk, subjectDetails: detailsOk, reportKey,
+  } = input;
+  // Gating happens at SERIALIZATION, never at generation: the cache, the
+  // corpus harvest, and the market-snapshot publisher all keep seeing
+  // whole reports, so one cached search serves free and Pro visitors
+  // alike and the corpus never starves on free traffic.
+  // The broker's own vault comps for this market + type, read once,
+  // outside the gate closure because the closure is synchronous and this
+  // is a database call. [] for everyone who is not a broker with rows
+  // here, which is almost every request — and an empty list makes the
+  // blend below return the very same report object, so a non-broker's
+  // response is byte-identical to what it was before this feature.
+  const vaultRows = internal
+    ? []
+    : await vaultCompsForReport(user, ent, {
+        market: marketOf(addressOk), type: typeOk, months: monthsOk,
+      });
+  // A colleague's comps, opted in to the firm (migration 032). Read
+  // alongside the broker's own and blended in the same place, because
+  // they are the same KIND of row — private, full weight, never public —
+  // and splitting them across two seams would be two chances to blend
+  // one of them upstream of the cache.
+  const firmCompRows = internal
+    ? []
+    : await orgCompsForReport(ent, user, {
+        market: marketOf(addressOk), type: typeOk, months: monthsOk,
+      });
+  // Filled after the allowance check so a refused account does not pay for a
+  // type-wide corpus read (the route's guest gate runs before all of this).
+  // The closure below captures this binding; cache-hit and billed exits both
+  // run after it is assigned.
+  let corpusRadiusRows = [];
+  let searched;
+
+  // One serialization funnel, shared with the bulk worker (see
+  // finishReportForViewer). The arrow is evaluated per call, so both
+  // bindings above are read at EXIT time: corpusRadiusRows is filled
+  // below, and `searched` carries the call's real spend, which only exists
+  // once the search has run.
+  const gate = (rep) => finishReportForViewer(rep, {
+    ent, internal, addressOk, typeOk, noteOk, monthsOk, sizeOk, txFocusOk, detailsOk,
+    corpusRadiusRows, vaultRows, firmCompRows,
+    callStats: searched ? searched.callStats : null,
+  });
+
+  // The free report allowance (2026-09-25): three reports a month on the
+  // free plan. Checked here, behind the route's guest gate and for its
+  // reasons — before anything is billed, and a real status so the client can
+  // open the pricing window rather than an error card. A re-run of a report
+  // already counted this month passes (reportCounted), and nothing is SPENT
+  // until a report is actually served (below).
+  if (!internal && !ENT.canRunReport(ent)) {
+    logEvent("report_limit", { prop_type: typeOk, market: marketOf(addressOk) });
+    const next = new Date(Date.now());
+    const resets = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 1));
+    const resetsOn = resets.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+    const err = new Error(`You've run your ${FREE_REPORTS_CAP} free reports this month. Pro runs unlimited reports; your free ones start again on ${resetsOn}.`);
+    err.code = "report_limit";
+    err.resetsOn = resets.toISOString();
+    throw err;
+  }
+
+  if (!internal && CORPUS_RADIUS) {
+    corpusRadiusRows = await corpusRowsForType(typeOk, 2000);
+  }
+
+  // One search pipeline, shared with the bulk worker: cache, derivable
+  // window, daily cap, size memo, corpus retrieval, the billed call and
+  // every side effect that must see the WHOLE report. See runCompSearch.
+  // Start the pace's one read now, unawaited (it never rejects), so it is in
+  // hand by the time a stream opens. See searchPaceNow. Only a caller that
+  // reads progress has a stream to put it on.
+  if (onProgress) seedSearchPace();
+  searched = await runCompSearch({
+    address: addressOk, type: typeOk, note: noteOk, months: monthsOk,
+    maxComps: maxCompsOk, txFocus: txFocusOk, subjectSizeSqft: sizeOk,
+    subjectDetails: detailsOk, skipCache, plan: ent.plan,
+    experiment,
+    // The rows read above the gate closure — the search budget and the
+    // serialization blend see the SAME list, so the report the floored
+    // budget produces always carries the comps that justified it.
+    vaultRows,
+    countsDailyCap: countsDailyCapFor(ent, internal),
+    onBilledStart,
+    onProgress,
+  });
+  // SERIALIZE FIRST, SPEND SECOND: gate() runs the radius blend, gateReport,
+  // attachPropertyCoords and the vault/firm blend, any of which can throw, and
+  // a report that was never served must cost nothing. (The route spends the
+  // guest allowance only after this returns, for the same reason.)
+  const served = await gate(searched.report);
+  // Spend the allowance only now, with a report in hand, and only for a
+  // limited account running a report not already counted this month.
+  // reports_remaining rides on the report like exports_remaining does,
+  // so the page can say what is left without another round trip.
+  if (!internal && typeof ent.reportsRemaining === "number") {
+    let left = ent.reportsRemaining;
+    if (!ent.reportCounted && user && await recordReportRun(user.id, reportKey, Date.now())) left = Math.max(0, left - 1);
+    served.reports_remaining = left;
+    served.reports_cap = FREE_REPORTS_CAP;
+  }
+  return { served, searched, reportKey };
+}
+
+// ---------------------------------------------------------------------------
 // Bulk valuation — the job store and the worker (migration 036)
 //
 // A Pro member pastes or uploads a list of addresses and gets a value on each,
@@ -23685,66 +23851,11 @@ const server = http.createServer((req, res) =>
             error: `Server is missing the ${PROVIDER.apiKeyEnv} environment variable.`,
           });
         }
-        // Validated/clamped so arbitrary client values can't reshape the prompt.
-        // The ceiling is also the entitlement's: free tops out at 12 months,
-        // Pro gets the full 120. Clamped rather than rejected so an over-long
-        // ask still returns a report — and because the clamp feeds the cache
-        // key, a free 24-month ask and a free 12-month ask share one entry.
-        const monthsOk = ENT.clampLookback(months, internal ? null : ent);
-        // Default 12 (was 8): more comps = steadier percentiles in the value
-        // hero. The anti-padding prompt rule keeps thin markets honest — the
-        // model returns fewer rather than inventing. Explorer/seed searches
-        // stay pinned at 8 (see /api/explore-market + gen-market-seed.js,
-        // which must stay in lockstep with each other, not with this default).
-        const maxCompsOk = [4, 6, 8, 10, 12].includes(Number(maxComps)) ? Number(maxComps) : 12;
-        const txFocusOk = ["both", "sales", "leases"].includes(String(txFocus)) ? String(txFocus) : "both";
-        const sizeNum = Math.round(Number(subjectSizeSqft));
-        const sizeOk = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.min(20_000_000, sizeNum) : null;
-        const addressOk = String(address).trim();
-        const typeOk = String(type);
-        const noteOk = note ? String(note).trim() : "";
-        const detailsOk = sanitizeSubjectDetails(typeOk, subjectDetails);
-
-        // Gating happens at SERIALIZATION, never at generation: the cache, the
-        // corpus harvest, and the market-snapshot publisher all keep seeing
-        // whole reports, so one cached search serves free and Pro visitors
-        // alike and the corpus never starves on free traffic.
-        // The broker's own vault comps for this market + type, read once,
-        // outside the gate closure because the closure is synchronous and this
-        // is a database call. [] for everyone who is not a broker with rows
-        // here, which is almost every request — and an empty list makes the
-        // blend below return the very same report object, so a non-broker's
-        // response is byte-identical to what it was before this feature.
-        const vaultRows = internal
-          ? []
-          : await vaultCompsForReport(await getSessionUser(req), ent, {
-              market: marketOf(addressOk), type: typeOk, months: monthsOk,
-            });
-        // A colleague's comps, opted in to the firm (migration 032). Read
-        // alongside the broker's own and blended in the same place, because
-        // they are the same KIND of row — private, full weight, never public —
-        // and splitting them across two seams would be two chances to blend
-        // one of them upstream of the cache.
-        const firmCompRows = internal
-          ? []
-          : await orgCompsForReport(ent, await getSessionUser(req), {
-              market: marketOf(addressOk), type: typeOk, months: monthsOk,
-            });
-        // Filled after the guest gate so a blocked anonymous visitor does not
-        // pay for a type-wide corpus read. The closure below captures this
-        // binding; cache-hit and billed exits both run after it is assigned.
-        let corpusRadiusRows = [];
-
-        // One serialization funnel, shared with the bulk worker (see
-        // finishReportForViewer). The arrow is evaluated per call, so both
-        // bindings below are read at EXIT time: corpusRadiusRows is filled
-        // after the guest gate, and `searched` carries the call's real spend,
-        // which only exists once the search has run.
-        const gate = (rep) => finishReportForViewer(rep, {
-          ent, internal, addressOk, typeOk, noteOk, monthsOk, sizeOk, txFocusOk, detailsOk,
-          corpusRadiusRows, vaultRows, firmCompRows,
-          callStats: searched ? searched.callStats : null,
-        });
+        // Validated/clamped so arbitrary client values can't reshape the
+        // prompt; the report itself is runCompReport's (2026-12-03), shared
+        // with the Claude connector.
+        const input = normalizeReportInput(
+          { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails }, ent, internal);
 
         // The gate's principle applied to live progress: a limited visitor
         // never receives more identified comps than the report itself will
@@ -23771,9 +23882,12 @@ const server = http.createServer((req, res) =>
         // consumed only when a report is actually served, so a failed search
         // never burns the free one. The client keys off `signin_required`,
         // never the status code.
+        // It comes before runCompReport's private reads and its report_limit,
+        // which a blocked visitor (always anonymous) would answer with [] and
+        // "unlimited" anyway.
         const guestGate = internal ? null : await guestGateFor(req);
         if (guestGate && guestGate.blocked) {
-          logEvent("signup_gate", { prop_type: typeOk, market: marketOf(addressOk) });
+          logEvent("signup_gate", { prop_type: input.type, market: marketOf(input.address) });
           if (!guestGate.cookieSpent) setGuestCookie(res, req);
           return sendJson(res, 403, {
             error: guestGateMessage("keep searching"),
@@ -23785,55 +23899,17 @@ const server = http.createServer((req, res) =>
         const consumeGuestSearch = (headersOpen) =>
           consumeGuestSearchFor(guestGate, req, res, headersOpen);
 
-        // The free report allowance (2026-09-25): three reports a month on the
-        // free plan. Checked here, beside the guest gate and for its reasons —
-        // before anything is billed, and plain JSON with a real status so the
-        // client can open the pricing window rather than an error card. A
-        // re-run of a report already counted this month passes (reportCounted),
-        // and nothing is SPENT until a report is actually served (below).
-        if (!internal && !ENT.canRunReport(ent)) {
-          logEvent("report_limit", { prop_type: typeOk, market: marketOf(addressOk) });
-          const next = new Date(Date.now());
-          const resets = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 1));
-          const resetsOn = resets.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
-          return sendJson(res, 403, {
-            error: `You've run your ${FREE_REPORTS_CAP} free reports this month. Pro runs unlimited reports; your free ones start again on ${resetsOn}.`,
-            code: "report_limit",
-            upgrade: true,
-            resetsOn: resets.toISOString(),
-          });
-        }
-        const reportKey = reportIdFor({ address, type });
-
-        if (!internal && CORPUS_RADIUS) {
-          corpusRadiusRows = await corpusRowsForType(typeOk, 2000);
-        }
-
-        // One search pipeline, shared with the bulk worker: cache, derivable
-        // window, daily cap, size memo, corpus retrieval, the billed call and
-        // every side effect that must see the WHOLE report. See runCompSearch.
-        let searched;
-        // Start the pace's one read now, unawaited (it never rejects), so it
-        // is in hand by the time the stream opens. See searchPaceNow.
-        if (wantsStream) seedSearchPace();
+        // The report: the viewer's private rows, the free allowance (a 403
+        // report_limit, plain JSON with a real status so the client can open
+        // the pricing window rather than an error card), the search, the
+        // serialization and the allowance spent. See runCompReport. The user
+        // is read once here, where the route read it for the vault, the firm
+        // and the allowance before; an internal caller has none.
+        const user = internal ? null : await getSessionUser(req);
+        let served;
         try {
-          searched = await runCompSearch({
-            address: addressOk, type: typeOk, note: noteOk, months: monthsOk,
-            maxComps: maxCompsOk, txFocus: txFocusOk, subjectSizeSqft: sizeOk,
-            subjectDetails: detailsOk, skipCache, plan: ent.plan,
-            experiment: experimentOk,
-            // The rows read above the gate closure — the search budget and the
-            // serialization blend see the SAME list, so the report the floored
-            // budget produces always carries the comps that justified it.
-            vaultRows,
-            // The cap is a scraper backstop, not a product limit: a paying
-            // subscriber must never be told the site is out of searches for
-            // the day, and neither must an internal caller.
-            // A Pro TRIAL is not exempt (2026-09-25): an account costs nothing
-            // to create, so a rotating-address scraper could otherwise sign up
-            // for a trial per burst and walk straight past the one backstop
-            // this cap exists to be.
-            countsDailyCap: (!ent.pro || ent.trial === true) && !internal,
+          ({ served } = await runCompReport({
+            user, ent, internal, input, skipCache, experiment: experimentOk,
             // The stream opens HERE and nowhere earlier. Everything the
             // pipeline answers before this point — the cache hit that matters
             // most, at 43ms — is plain JSON with a real status code, and the
@@ -23855,8 +23931,16 @@ const server = http.createServer((req, res) =>
             onProgress: wantsStream
               ? (evt) => { if (sse) sse.send("progress", guardComp(evt)); }
               : null,
-          });
+          }));
         } catch (err) {
+          if (err && err.code === "report_limit") {
+            return sendJson(res, 403, {
+              error: err.message,
+              code: "report_limit",
+              upgrade: true,
+              resetsOn: err.resetsOn,
+            });
+          }
           if (err && err.code === "daily_cap") {
             return sendJson(res, 429, {
               error: "This site has reached its daily search limit. Please try again after midnight UTC.",
@@ -23872,22 +23956,12 @@ const server = http.createServer((req, res) =>
         // of it meant an anonymous visitor got no report AND lost their one
         // free search - with the cn_guest cookie already set, so the retry was
         // refused with signin_required for a report they never received.
+        // runCompReport returns only once gate() has, so consuming here,
+        // after it, keeps that order.
         //
         // /api/explore-market has always had this ordering right (it consumes
         // only on a published 200); this is the same rule at the sibling exit.
-        const served = await gate(searched.report);
         consumeGuestSearch(Boolean(sse));
-        // Spend the allowance only now, with a report in hand, and only for a
-        // limited account running a report not already counted this month.
-        // reports_remaining rides on the report like exports_remaining does,
-        // so the page can say what is left without another round trip.
-        if (!internal && typeof ent.reportsRemaining === "number") {
-          const u = await getSessionUser(req);
-          let left = ent.reportsRemaining;
-          if (!ent.reportCounted && u && await recordReportRun(u.id, reportKey, Date.now())) left = Math.max(0, left - 1);
-          served.reports_remaining = left;
-          served.reports_cap = FREE_REPORTS_CAP;
-        }
         if (sse) return sse.finish("result", served);
         return sendJson(res, 200, served);
       } catch (err) {

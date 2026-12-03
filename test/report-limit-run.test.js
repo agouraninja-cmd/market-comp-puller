@@ -122,6 +122,38 @@ test("a free account runs three reports a month, then is asked to upgrade", asyn
   assert.equal(cfg2.pro.reportsRemaining, 0);
 });
 
+test("a blocked guest is asked to sign in, never told about the report allowance", async (t) => {
+  // The guest gate sits in the route and the allowance in runCompReport
+  // (2026-12-03); the gate must still answer first, and nothing is searched.
+  const env = await bootAll({ GUEST_SEARCH_LIMIT: "0", FREE_REPORTS_PER_MONTH: "1" });
+  t.after(() => env.stop());
+  const { srv, stub } = env;
+  const r = await fetch(srv.base + "/api/comps", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ address: "9 Guest St, Boise, ID", type: "Industrial", months: 24 }),
+  });
+  assert.equal(r.status, 403);
+  const body = await r.json();
+  assert.equal(body.signin_required, true, "the guest gate's refusal");
+  assert.equal(body.code, undefined, "not the report_limit refusal");
+  assert.equal(stub.calls.length, 0, "refused before anything was searched");
+
+  // And a signed-in free account past its allowance still gets report_limit
+  // from the core, with nothing searched for the refused report.
+  const first = await run(srv, FREE, "1 Guest St, Boise, ID");
+  assert.equal(first.status, 200);
+  const before = stub.calls.length;
+  const second = await run(srv, FREE, "2 Guest St, Boise, ID");
+  assert.equal(second.status, 403);
+  const refused = await second.json();
+  assert.deepEqual(Object.keys(refused), ["error", "code", "upgrade", "resetsOn"], "the refusal's shape is unchanged");
+  assert.equal(refused.code, "report_limit");
+  assert.match(refused.error, /^You've run your 1 free reports this month\. Pro runs unlimited reports; your free ones start again on [A-Z][a-z]+ 1\.$/);
+  assert.ok(!Number.isNaN(Date.parse(refused.resetsOn)));
+  assert.equal(stub.calls.length, before);
+});
+
 test("Pro has no report allowance and leaves no tally", async (t) => {
   const env = await bootAll();
   t.after(() => env.stop());

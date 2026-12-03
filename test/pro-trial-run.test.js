@@ -123,8 +123,12 @@ test("an unreadable PRO_TRIAL_START refuses to boot", async () => {
 test("a trial is not exempt from the site-wide daily search cap", () => {
   // Accounts cost nothing to create. If a trial were exempt like a paying
   // subscriber, a scraper could sign up for a trial per burst and walk past
-  // the one backstop DAILY_SEARCH_CAP exists to be.
-  assert.match(SERVER_JS, /countsDailyCap: \(!ent\.pro \|\| ent\.trial === true\) && !internal/);
+  // the one backstop DAILY_SEARCH_CAP exists to be. Since 2026-12-03 the rule
+  // is one function, which the comp report core (the route's and the Claude
+  // connector's) hands to the search.
+  assert.match(SERVER_JS,
+    /function countsDailyCapFor\(ent, internal\) \{\s*return \(!ent\.pro \|\| ent\.trial === true\) && !internal;\s*\}/);
+  assert.match(SERVER_JS, /countsDailyCap: countsDailyCapFor\(ent, internal\)/);
 });
 
 test("a trial yields to a firm seat", () => {

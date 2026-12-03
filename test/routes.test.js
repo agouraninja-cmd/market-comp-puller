@@ -4054,16 +4054,47 @@ test("the comps route serializes the report before it spends the free search", (
   // Walk back to the exits that precede that catch.
   const from = src.lastIndexOf("consumeGuestSearch(Boolean(sse))", start);
   assert.ok(from > 0, "the comps route should still consume the guest allowance");
-  const gateCall = src.lastIndexOf("await gate(searched.report)", start);
+  // Since 2026-12-03 the report is built and serialized by runCompReport,
+  // which the route awaits; gate() is awaited inside it before it returns.
+  const coreCall = src.lastIndexOf("await runCompReport(", start);
+  assert.ok(coreCall > 0, "the route should still build its report through runCompReport");
+  assert.ok(coreCall < from,
+    "runCompReport (and the gate() inside it) must be awaited BEFORE consumeGuestSearch — " +
+    "otherwise a throw in serialization returns 502 with the visitor's one free search already spent");
+  const coreStart = src.indexOf("async function runCompReport(");
+  const coreEnd = src.indexOf("\n}\n", coreStart);
+  assert.ok(coreStart > 0 && coreEnd > coreStart, "runCompReport should still exist");
+  const core = src.slice(coreStart, coreEnd);
+  const gateCall = core.indexOf("const served = await gate(searched.report)");
   assert.ok(gateCall > 0, "the report should still be serialized through gate()");
-  assert.ok(gateCall < from,
-    "gate() must be awaited BEFORE consumeGuestSearch — otherwise a throw in " +
-    "serialization returns 502 with the visitor's one free search already spent");
+  assert.ok(gateCall < core.indexOf("return { served, searched, reportKey }"),
+    "runCompReport must return the SERIALIZED report");
 
   // And the serialized value is reused at both exits rather than gate() being
   // called again per exit, which would re-run the blend and could throw after
   // the allowance was already consumed.
   const tail = src.slice(from, start);
-  assert.equal((tail.match(/await gate\(/g) || []).length, 0,
-    "neither exit should call gate() again after the allowance is spent");
+  assert.equal((tail.match(/await gate\(|runCompReport\(/g) || []).length, 0,
+    "neither exit should serialize again after the allowance is spent");
+});
+
+test("the comps route asks the guest gate before the free report allowance", () => {
+  // The guest gate's 403 (signin_required) must still come before
+  // runCompReport's report_limit 403, as it did when both sat in the route
+  // (moved 2026-12-03): a blocked visitor is asked to sign in, never told
+  // about a monthly allowance they do not have.
+  const src = serverSource();
+  const route = src.indexOf('req.url === "/api/comps"');
+  const end = src.indexOf('console.error("Error handling /api/comps:"', route);
+  assert.ok(route > 0 && end > route, "the /api/comps route should still exist");
+  const body = src.slice(route, end);
+  const guest = body.indexOf("await guestGateFor(req)");
+  const core = body.indexOf("await runCompReport(");
+  assert.ok(guest > 0 && core > 0, "the route should still hold both");
+  assert.ok(guest < core, "the guest gate must be asked before the report core runs");
+  assert.doesNotMatch(body, /ENT\.canRunReport\(/, "the allowance is checked in the core, once");
+  const coreSrc = src.slice(src.indexOf("async function runCompReport("));
+  const limit = coreSrc.indexOf("!ENT.canRunReport(ent)");
+  assert.ok(limit > 0 && limit < coreSrc.indexOf("await runCompSearch("),
+    "the core refuses an exhausted allowance before anything is searched");
 });

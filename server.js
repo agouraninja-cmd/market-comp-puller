@@ -19974,10 +19974,12 @@ function renderLeadershipPageHTML(signedIn) {
 // its date stale or restamped the other, which had not changed. Move a date
 // only when THAT document's text changes.
 const TERMS_UPDATED = "August 14, 2026";
-// The Privacy Policy last changed when its Google Fonts line began to name
-// email as well as pages (November 15, 2026). The line itself joined the
-// list of outside services the evening before.
-const PRIVACY_UPDATED = "November 15, 2026";
+// The Privacy Policy last changed for the Claude connector (December 3,
+// 2026): Anthropic as a recipient when a member connects Claude, the loan
+// figures its collateral check reads once, and the cn_oauth_resume cookie.
+// Before that, when its Google Fonts line began to name email as well as
+// pages (November 15, 2026).
+const PRIVACY_UPDATED = "December 3, 2026";
 
 function renderTermsPageHTML(signedIn) {
   const title = "Terms of Service | CompNinja";
@@ -20095,6 +20097,9 @@ function renderPrivacyPageHTML(signedIn) {
     `stored, and they are not visible to any other user. The sole exception is your own portfolio: ` +
     `saving a report to a signed-in account stores these inputs in that account so your analysis can be ` +
     `restored across devices.</p>` +
+    `<p>One other exception: if you connect Claude to your account (see Section 4) and ask it to check a loan against one of ` +
+    `your reports, Claude sends us the loan amount, purchase price and loan-to-value limit you give it. ` +
+    `We use them once to answer and do not store them.</p>` +
 
     `<h2>3. How We Use Information</h2>` +
     `<p>We use the information described above to generate your reports; to connect broker-opinion ` +
@@ -20113,6 +20118,14 @@ function renderPrivacyPageHTML(signedIn) {
     `<li><strong>Google</strong> (Gemini) may perform the AI-assisted comparable search. It receives ` +
     `the same information as Anthropic above, and does not receive the financial inputs described in ` +
     `Section 2.</li>` +
+    // The Claude connector (2026-12-03; .claude/rules/mcp.md). Off unless
+    // MCP=on, and only for a member who connects it: what Claude asks for
+    // leaves in a tool result to Anthropic, under the member's own terms.
+    `<li><strong>Anthropic</strong>, the maker of Claude, also receives information if you connect Claude ` +
+    `to your CompNinja account. The reports, comps and other data you ask Claude for are then sent to ` +
+    `Anthropic, under the terms of your own Claude account. Your own private comps are sent in full only ` +
+    `if you allow it when you connect; otherwise, and always for comps other members of your firm share ` +
+    `with you, they are sent only as anonymized figures, without addresses or sale prices.</li>` +
     `<li><strong>Supabase</strong> provides database hosting, and <strong>Render</strong> provides ` +
     `application hosting.</li>` +
     `<li><strong>Stripe</strong> processes subscription payments. Card details are provided by you ` +
@@ -20141,7 +20154,10 @@ function renderPrivacyPageHTML(signedIn) {
     `allowance for visitors without an account; and <code>cn_vid</code>, an httpOnly cookie holding a ` +
     `random identifier so that our own usage statistics can tell one visit apart from another; and, only ` +
     `for the duration of a sign-in with Google, <code>cn_gstate</code>, a short-lived httpOnly cookie that ` +
-    `protects that sign-in against forgery and expires within minutes. The ` +
+    `protects that sign-in against forgery and expires within minutes; and, when that sign-in starts ` +
+    `from the page that connects Claude to your account, <code>cn_oauth_resume</code>, a short-lived ` +
+    `httpOnly cookie holding that page's address so the sign-in can bring you back to it, which also ` +
+    `expires within minutes. The ` +
     `<code>cn_vid</code> identifier is a random number: it is not derived from your IP address, your device, or anything else ` +
     `about you, and it is never combined with data from other sites. For the free-search allowance the ` +
     `Service also stores a one-way hashed form of your IP address; the address itself is not retained. ` +

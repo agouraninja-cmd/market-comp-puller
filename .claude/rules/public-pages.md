@@ -307,7 +307,14 @@ markets.md that says a public page has Georgia headings or loads no font.
   email"). One `LEGAL_UPDATED` used to date
   both, so changing one document either left its date stale or restamped
   the other. Move a date only when that document's own text changes; the
-  test reads both pages.
+  test reads both pages. **`PRIVACY_UPDATED` moved to December 3, 2026**
+  for the Claude connector (mcp.md): a second Anthropic line in the
+  providers list (what a member asks Claude for goes to Anthropic under
+  their own Claude account's terms; private comps in full only with the
+  consent box, a colleague's always anonymized), a paragraph in section 2
+  (the collateral check's loan figures, read once and not stored), and
+  `cn_oauth_resume` in the cookie list. Written while the feature is off;
+  a test in `test/public-pages.test.js` pins each line.
 - Tests: `test/vault-shell.test.js` asks the public `/markets` for the font
   once, ahead of the stylesheet, with none of the member rules, and reads
   the public page files and the shared stylesheet for a serif.

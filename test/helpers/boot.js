@@ -225,6 +225,10 @@ async function bootOnce(env) {
       BOV_AUTOPILOT: "",
       BOV_FROM: "",
       BOV_DAILY_SEARCHES: "",
+      // The Claude connector (2026-12-03), off by default here so a
+      // developer's own MCP=on cannot turn "these paths 404" into OAuth
+      // routes. test/mcp-run.test.js turns it on.
+      MCP: "",
       ...env,
     },
     // stderr is piped (stdout stays ignored: the startup banner is noise)

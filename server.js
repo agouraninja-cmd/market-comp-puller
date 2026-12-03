@@ -272,6 +272,12 @@ const GAUTH = require("./google-auth");
 // column, the mail and the two /api/account/confirm routes, and every read
 // that RECOGNIZES somebody by their email asks through provenEmail().
 const EMAILVERIFY = require("./email-verify");
+// The Claude connector's authorization server (2026-12-03; migration 068):
+// what a registration, an authorization request, a code and a token must
+// prove, and the pages a member decides on. Both pure; server.js owns the
+// tables and the routes (handleMcpRoutes).
+const MCPOAUTH = require("./mcp-oauth");
+const MCPPAGE = require("./mcp-consent-page");
 const MARKETHERO = require("./market-hero");
 // Which single momentum claim a city's carved map area may make when one
 // city shape holds several markets — see market-area.js's header.
@@ -1755,6 +1761,25 @@ const ACCOUNT_WALL = String(process.env.ACCOUNT_WALL ?? "on").trim().toLowerCase
 // its link is written to the log, as a reset link is. Switching the check off
 // whenever mail is off would reopen the hole on any deploy where mail broke.
 const EMAIL_VERIFICATION = !/^(0|off|false|no)$/i.test(String(process.env.EMAIL_VERIFICATION || "").trim());
+// The Claude connector (2026-12-03): MCP=on serves /mcp, /oauth/* and the two
+// /.well-known/oauth-* documents; off (the default) leaves every one of them
+// to today's 404, which is the rollback. An unknown value exits at boot (the
+// WARM_TABS rule: a switch that seems to work and changes nothing is the worst
+// outcome). It needs migration 068 and a database: without either the routes
+// answer 503 `not_ready`, never a file (CLAUDE.md rule 4).
+const MCP_SETTING = String(process.env.MCP || "off").trim().toLowerCase();
+if (!["on", "off"].includes(MCP_SETTING)) {
+  console.error(`⛔ MCP="${MCP_SETTING}" is not one of: on, off`);
+  process.exit(1);
+}
+const MCP_ON = MCP_SETTING === "on";
+// The one protected resource, which a code and a token are bound to (RFC 8707).
+const MCP_RESOURCE = SITE_URL + "/mcp";
+// The consent form's csrf key: email-verify's choice and for its reason
+// (EMAIL_CONFIRM_SECRET): the service key wherever a database exists, which
+// is the only place the connector runs; the MAC is domain-separated
+// ("mcp-consent:"), so no other use of the key can mint one.
+const MCP_CONSENT_SECRET = SUPABASE_SERVICE_KEY || crypto.randomBytes(32).toString("hex");
 // GUEST_SEARCH_LIMIT: unset/1 = one free search per visitor; any integer N =
 // N free; 0 = sign-in required before any search; "off" = gate disabled
 // entirely, the app behaves exactly as it did before the gate existed. "off"
@@ -1951,6 +1976,17 @@ const GSTATE_COOKIE = "cn_gstate";
 function gstateCookie(req, value, maxAgeSec) {
   const secure = /^(localhost(:\d+)?$|127\.)/.test(String(req.headers.host || "")) ? "" : "; Secure";
   return `${GSTATE_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}${secure}`;
+}
+// Where "Continue with Google" comes back to when it started on the Claude
+// connector's sign-in page (2026-12-03). The callback otherwise always lands
+// on "/", and EMAILVERIFY.safeNext allows only a shared report. Shaped like
+// the state nonce: httpOnly, Lax (it must ride the top-level GET back from
+// Google), ten minutes, cleared on every callback exit. Its value is a path
+// MCPOAUTH.safeResumePath accepted, checked again when it is read.
+const OAUTH_RESUME_COOKIE = "cn_oauth_resume";
+function oauthResumeCookie(req, value, maxAgeSec) {
+  const secure = /^(localhost(:\d+)?$|127\.)/.test(String(req.headers.host || "")) ? "" : "; Secure";
+  return `${OAUTH_RESUME_COOKIE}=${value ? encodeURIComponent(value) : ""}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}${secure}`;
 }
 
 // The redirect URI Google sends the visitor back to. It must match a URI
@@ -2247,6 +2283,11 @@ async function deleteSessionByToken(token) {
 }
 async function deleteSessionsForUser(userId) {
   for (const [k, v] of sessionCache) { if (v.user_id === userId) sessionCache.delete(k); }
+  // Every device signs in again, and so does Claude (2026-12-03): a password
+  // reset and the Google take-back both mean "whoever else held this account
+  // is out", and a connector somebody else consented to is one more door.
+  // Never throws, so it cannot fail the reset it rides on.
+  await revokeMcpGrantsForUser(userId);
   if (DB_CONFIGURED) return sbRequest("DELETE", `sessions?user_id=eq.${encodeURIComponent(userId)}`);
   const s = await accountStore();
   s.sessions = s.sessions.filter((x) => x.user_id !== userId);
@@ -2336,6 +2377,109 @@ async function requireUser(req, res) {
   const user = await getSessionUser(req);
   if (!user) { sendJson(res, 401, { error: "Not signed in." }); return null; }
   return user;
+}
+
+// ---------------------------------------------------------------------------
+// The Claude connector's tokens (2026-12-03; migration 068, rules in
+// mcp-oauth.js). Claude calls /mcp with `Authorization: Bearer <token>` and
+// that is the only credential /mcp reads: never cn_session (any web page
+// could otherwise post tool calls riding a member's cookie), never
+// x-admin-key or the admin cookie (CLAUDE.md rule 1). A token is stored only
+// as its sha256 hash, like a session.
+// ---------------------------------------------------------------------------
+// access_hash -> { at, token, grant }. sessionCache's shape and its trade:
+// another instance may honour a revoked token for up to a minute, the same
+// class of lag a signed-out session already has. Revocation here clears it.
+const mcpTokenCache = new Map();
+const MCP_TOKEN_CACHE_MS = 60 * 1000;
+function dropMcpTokenCache(match) {
+  for (const [k, v] of mcpTokenCache) { if (match(v)) mcpTokenCache.delete(k); }
+}
+// An unrun migration 068, as PostgREST words it. Told apart from an outage
+// so the routes can say `not_ready` (the fix is the migration, not a retry).
+function mcpTablesMissing(err) {
+  return /PGRST205|Could not find the table|42P01|relation .* does not exist/i.test(String(err && err.message));
+}
+
+// Who is calling /mcp? { user, grant } or null. user is narrowed exactly as a
+// session's is (narrowSessionUser), so email_verified rides along and a firm
+// seat, found by address, is recognized only once it is proven (rule 16).
+// THROWS on a database error, so /mcp can answer 503 rather than a 401 that
+// would send Claude through the whole sign-in again.
+async function userForBearer(req) {
+  const tok = MCPOAUTH.bearerFrom(req.headers);
+  // A string we never minted is refused without a read.
+  if (!DB_CONFIGURED || !MCPOAUTH.looksLike("access", tok)) return null;
+  const h = sha256Hex(tok);
+  const now = Date.now();
+  let hit = mcpTokenCache.get(h);
+  if (hit && now - hit.at > MCP_TOKEN_CACHE_MS) { mcpTokenCache.delete(h); hit = null; }
+  if (!hit) {
+    const rows = await sbRequest("GET", `mcp_tokens?access_hash=eq.${h}&limit=1`);
+    const token = rows && rows[0];
+    if (!token) return null;
+    const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(token.grant_id)}&limit=1`);
+    const grant = grants && grants[0];
+    if (!grant) return null;
+    hit = { at: now, token, grant };
+    if (mcpTokenCache.size > 5000) mcpTokenCache.clear(); // crude cap; repopulates on demand
+    mcpTokenCache.set(h, hit);
+  }
+  const { token, grant } = hit;
+  const live = (iso) => Date.parse(iso) > now;
+  if (token.revoked_at || grant.revoked_at || !live(token.access_expires_at) || !live(grant.expires_at)
+      || token.user_id !== grant.user_id || token.resource !== MCP_RESOURCE) {
+    return null;
+  }
+  // findUserById keeps returning the whole row (rule 16: verifiedOf reads
+  // whether the column's key is there at all).
+  const row = await findUserById(grant.user_id);
+  if (!row) return null;
+  // getSessionUser's analytics stamp, for the same reason: every event this
+  // request logs belongs to the member whose token it is.
+  const ctx = REQUEST_CONTEXT.getStore();
+  if (ctx) ctx.userId = row.id;
+  return {
+    user: narrowSessionUser(row),
+    grant: {
+      id: grant.id,
+      client_id: grant.client_id,
+      scope: grant.scope,
+      // The consent page's box: may the member's own comps leave for Anthropic?
+      privateComps: MCPOAUTH.hasScope(grant.scope, "private_comps"),
+      expires_at: grant.expires_at,
+    },
+  };
+}
+
+// One consent withdrawn: the grant and every token hanging off it. Throws, so
+// the token endpoint's reuse detection never reports a revoke it did not make.
+async function revokeMcpGrant(grantId) {
+  dropMcpTokenCache((e) => e.grant.id === grantId);
+  const at = new Date().toISOString();
+  const id = encodeURIComponent(grantId);
+  await sbRequest("PATCH", `mcp_grants?id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+  await sbRequest("PATCH", `mcp_tokens?grant_id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+}
+
+// Every consent this account has given, withdrawn (deleteSessionsForUser: a
+// password reset and the Google take-back). DB only, and NEVER throws: it
+// rides on a reset that must not fail because of it. Runs whether or not MCP
+// is on, so a rollback and a later re-launch cannot revive a token issued
+// before the reset. A missing table (068 not run) is the normal state of a
+// deployment that never had the connector, so it is not logged.
+async function revokeMcpGrantsForUser(userId) {
+  if (!userId) return;
+  dropMcpTokenCache((e) => e.grant.user_id === userId);
+  if (!DB_CONFIGURED) return;
+  const at = new Date().toISOString();
+  const id = encodeURIComponent(userId);
+  try {
+    await sbRequest("PATCH", `mcp_grants?user_id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+    await sbRequest("PATCH", `mcp_tokens?user_id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+  } catch (err) {
+    if (!mcpTablesMissing(err)) console.error("Revoking connector tokens failed (the sessions are still retired):", err.message);
+  }
 }
 
 // Gate for the broker lead inbox routes: signed in (401), Pro (403),
@@ -23956,6 +24100,558 @@ async function checkExploreCity(req, city, state) {
   return verdict;
 }
 
+// ---------------------------------------------------------------------------
+// The Claude connector's routes (2026-12-03; plan
+// docs/superpowers/plans/2026-12-03-mcp-connector.md §3; rules in
+// mcp-oauth.js, pages in mcp-consent-page.js, tables in migration 068).
+//
+// Discovery (RFC 9728, RFC 8414), registration (RFC 7591), the authorization
+// code with PKCE, refresh rotation, revocation (RFC 7009), and /mcp itself
+// (Phase 3 fills in its methods). Only when MCP=on; off, every path below
+// falls through to today's 404.
+//
+// What must stay true here:
+//   - DB only. Without a database, or before 068 has run, every route answers
+//     503 `not_ready`. Never a file (rule 4): a token on Render's disk is a
+//     member silently disconnected on the next deploy.
+//   - Nothing here reads x-admin-key or the admin cookie (rule 1), and /mcp
+//     reads no cookie at all.
+//   - GET /oauth/authorize WRITES NOTHING (rule 15). A code is minted only on
+//     the consent POST, after its Origin, its csrf MAC, a re-validation and a
+//     fresh entitlement check.
+//   - Limits key on the client or the member, never the IP: every Claude
+//     user arrives from Anthropic's same few addresses.
+//   - Every secret is stored hashed, and no secret but the RFC's one-time
+//     code is ever put in a URL.
+// ---------------------------------------------------------------------------
+const MCP_PATHS = new Set([
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-authorization-server",
+  "/oauth/register",
+  "/oauth/authorize",
+  "/oauth/token",
+  "/oauth/revoke",
+  "/mcp",
+]);
+function isMcpPath(p) { return MCP_PATHS.has(p); }
+const MCP_CLIENT_ID_RE = /^cnmcp_client_[A-Za-z0-9_-]{22}$/;
+const MCP_FORM_MAX = 16 * 1024;
+const MCP_BODY_MAX = 64 * 1024;
+const MCP_WINDOW_MS = 15 * 60 * 1000;
+const isoAt = (ms) => new Date(ms).toISOString();
+
+async function findMcpClient(clientId) {
+  // Only an id we minted reaches the database.
+  if (!MCP_CLIENT_ID_RE.test(String(clientId || ""))) return null;
+  const rows = await sbRequest("GET", `mcp_clients?client_id=eq.${encodeURIComponent(clientId)}&limit=1`);
+  return (rows && rows[0]) || null;
+}
+
+// Registrations nobody used within a day go, on a registration request (never
+// a timer: rule 12), at most every ten minutes per process. A client a member
+// has consented to is stamped `last_used_at` first, so it is never pruned.
+let mcpClientPruneAt = 0;
+async function pruneUnusedMcpClients() {
+  const now = Date.now();
+  if (now - mcpClientPruneAt < 10 * 60 * 1000) return;
+  mcpClientPruneAt = now;
+  const cutoff = isoAt(now - MCPOAUTH.UNUSED_CLIENT_TTL_MS);
+  try {
+    await sbRequest("DELETE", `mcp_clients?last_used_at=is.null&created_at=lt.${encodeURIComponent(cutoff)}`);
+  } catch (err) {
+    if (!mcpTablesMissing(err)) console.error("Pruning unused connector registrations failed:", err.message);
+  }
+}
+// Expired codes go on a token request, at most once a minute per process.
+let mcpCodePruneAt = 0;
+async function pruneExpiredMcpCodes() {
+  const now = Date.now();
+  if (now - mcpCodePruneAt < 60 * 1000) return;
+  mcpCodePruneAt = now;
+  try {
+    await sbRequest("DELETE", `mcp_codes?expires_at=lt.${encodeURIComponent(isoAt(now))}`);
+  } catch (err) {
+    if (!mcpTablesMissing(err)) console.error("Pruning expired connector codes failed:", err.message);
+  }
+}
+
+function handleMcpRoutes(req, res) {
+  const path = req.url.split("?")[0];
+  const send = (status, headers, body) => {
+    if (res.headersSent) return;
+    res.writeHead(status, headers);
+    res.end(body);
+  };
+  // OAuth answers are never cached (RFC 6749 §5.1), whatever they say.
+  const json = (status, obj, headers) => send(status, {
+    "content-type": "application/json", "cache-control": "no-store", pragma: "no-cache", ...(headers || {}),
+  }, JSON.stringify(obj));
+  const html = (status, page) => send(status, {
+    "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow",
+  }, page);
+  const redirect = (location) => send(302, { location, "cache-control": "no-store", pragma: "no-cache" }, "");
+  const errorPage = (status, title, message) => html(status, MCPPAGE.renderErrorPage({ title, message }));
+  const isPage = path === "/oauth/authorize";
+  const notReady = () => (isPage
+    ? errorPage(503, "Connecting Claude is not switched on yet", "Please try again later.")
+    : json(503, { error: "temporarily_unavailable", error_description: "The Claude connector is not switched on yet.", code: "not_ready" }));
+  const fail = (err) => {
+    if (res.headersSent) return;
+    if (err && err.tooLarge) return json(413, { error: "invalid_request", error_description: "The request is too large." });
+    if (mcpTablesMissing(err)) return notReady();
+    // The message is PostgREST's or ours: a path and a status, never a token
+    // (only hashes are ever sent to the database).
+    console.error(`Connector ${req.method} ${path} failed:`, err && err.message);
+    return isPage
+      ? errorPage(500, "Something went wrong", "Nothing was connected. Go back to Claude and try again.")
+      : json(500, { error: "server_error", error_description: "Something went wrong. Please try again." });
+  };
+  // A body read with a ceiling. Past it the rest is discarded and the request
+  // answered 413, rather than the socket destroyed with no answer at all.
+  const body = (max) => new Promise((resolve, reject) => {
+    let text = "";
+    let over = false;
+    req.setEncoding("utf8");
+    req.on("data", (c) => { if (over) return; text += c; if (text.length > max) { over = true; text = ""; } });
+    req.on("end", () => (over ? reject(Object.assign(new Error("too large"), { tooLarge: true })) : resolve(text)));
+    req.on("error", reject);
+  });
+  // A token or revoke body: form-encoded per RFC 6749, JSON tolerated.
+  const formOf = (text) => {
+    if (/application\/json/i.test(String(req.headers["content-type"] || ""))) {
+      let o = null;
+      try { o = JSON.parse(text || "{}"); } catch (_) { o = null; }
+      const params = {};
+      if (o && typeof o === "object" && !Array.isArray(o)) {
+        for (const [k, v] of Object.entries(o)) if (typeof v === "string") params[k] = v;
+      }
+      return { params, repeated: [] };
+    }
+    return MCPOAUTH.readParams(new URLSearchParams(text));
+  };
+  const empty = (status, headers) => send(status, headers || {}, "");
+  const h = { json, html, redirect, errorPage, body, formOf, empty };
+
+  if (!DB_CONFIGURED) { req.resume(); return notReady(); }
+
+  if (path.startsWith("/.well-known/")) return mcpMetadata(req, h, path);
+  let run = null;
+  if (path === "/oauth/register") run = mcpRegister(req, h);
+  else if (path === "/oauth/authorize" && req.method === "GET") run = mcpAuthorizeGet(req, h);
+  else if (path === "/oauth/authorize" && req.method === "POST") run = mcpAuthorizePost(req, h);
+  else if (path === "/oauth/authorize") { req.resume(); return json(405, { error: "invalid_request" }, { allow: "GET, POST" }); }
+  else if (path === "/oauth/token") run = mcpToken(req, h);
+  else if (path === "/oauth/revoke") run = mcpRevoke(req, h);
+  else run = mcpEndpoint(req, h);
+  run.catch(fail);
+}
+
+// RFC 9728 and RFC 8414. Public, credential-free, GET only, so CORS is open
+// on these two documents and nowhere else here.
+function mcpMetadata(req, h, path) {
+  const cors = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, OPTIONS",
+    "access-control-allow-headers": "mcp-protocol-version",
+  };
+  if (req.method === "OPTIONS") return h.empty(204, { ...cors, "access-control-max-age": "600" });
+  if (req.method !== "GET" && req.method !== "HEAD") { req.resume(); return h.json(405, { error: "invalid_request" }, { ...cors, allow: "GET, OPTIONS" }); }
+  const doc = path === "/.well-known/oauth-authorization-server"
+    ? MCPOAUTH.authorizationServerMetadata(SITE_URL)
+    : MCPOAUTH.protectedResourceMetadata(SITE_URL);
+  return h.json(200, doc, { ...cors, "cache-control": "public, max-age=300" });
+}
+
+// POST /oauth/register (RFC 7591). Anybody may register; whatever they
+// register can only ever receive a code at Claude's own callback.
+async function mcpRegister(req, h) {
+  if (req.method !== "POST") { req.resume(); return h.json(405, { error: "invalid_request" }, { allow: "POST" }); }
+  // One limiter for the whole site, not per IP: Claude registers from shared
+  // addresses, so a per-IP limit would be a per-Anthropic one.
+  if (rateLimited("oauthreg", 200, MCP_WINDOW_MS)) {
+    req.resume();
+    return h.json(429, { error: "temporarily_unavailable", error_description: "Too many registrations. Please try again shortly." }, { "retry-after": "60" });
+  }
+  const text = await h.body(MCP_FORM_MAX);
+  let parsed = null;
+  try { parsed = JSON.parse(text || "null"); } catch (_) {
+    return h.json(400, { error: "invalid_client_metadata", error_description: "The registration must be JSON." });
+  }
+  const v = MCPOAUTH.validateRegistration(parsed);
+  if (!v.ok) return h.json(400, { error: v.error, error_description: v.description });
+  await pruneUnusedMcpClients();
+  const clientId = MCPOAUTH.mintClientId();
+  const secret = v.value.authMethod === "none" ? "" : MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.clientSecret);
+  const issued = Date.now();
+  await sbRequest("POST", "mcp_clients", {
+    client_id: clientId,
+    secret_hash: secret ? MCPOAUTH.hashSecret(secret) : null,
+    auth_method: v.value.authMethod,
+    client_name: v.value.clientName || null,
+    redirect_uris: v.value.redirectUris,
+    created_at: isoAt(issued),
+  }, { prefer: "return=minimal" });
+  return h.json(201, {
+    client_id: clientId,
+    client_id_issued_at: Math.floor(issued / 1000),
+    client_name: v.value.clientName || undefined,
+    redirect_uris: v.value.redirectUris,
+    grant_types: MCPOAUTH.GRANT_TYPES.slice(),
+    response_types: ["code"],
+    token_endpoint_auth_method: v.value.authMethod,
+    ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+  });
+}
+
+// GET /oauth/authorize: which page the member sees. Reads only (rule 15): a
+// prerender, a link scanner or a refresh of this page can never mint a code.
+async function mcpAuthorizeGet(req, h) {
+  const { params, repeated } = MCPOAUTH.readParams(new URL(req.url, "http://localhost").searchParams);
+  const clientId = String(params.client_id || "").slice(0, 64);
+  if (rateLimited("oauthauthz:" + clientId, 300, MCP_WINDOW_MS)) {
+    return h.errorPage(429, "Too many attempts", "Please wait a few minutes, then connect again from Claude.");
+  }
+  const client = await findMcpClient(clientId);
+  const v = MCPOAUTH.validateAuthorize(params, { client, resource: MCP_RESOURCE, repeated });
+  // A bad client or redirect is never redirected to (RFC 6749 §4.1.2.1).
+  if (!v.ok && v.fatal) return h.errorPage(400, "This connection link cannot be used", `${v.description} Go back to Claude and connect again.`);
+  if (!v.ok) {
+    return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+      redirectUri: v.redirectUri, error: v.error, description: v.description, state: v.state, iss: SITE_URL,
+    }));
+  }
+  const a = v.value;
+  const user = await getSessionUser(req);
+  if (!user) {
+    // "Continue with Google" comes back here through cn_oauth_resume (the
+    // callback otherwise always lands on "/").
+    const resume = MCPOAUTH.safeResumePath(req.url);
+    const googleHref = GOOGLE_OAUTH_CONFIGURED && resume ? `/auth/google?next=${encodeURIComponent(resume)}` : "";
+    return h.html(200, MCPPAGE.renderSignInPage({ googleHref }));
+  }
+  const cancelHref = MCPOAUTH.authorizeRedirectUrl({
+    redirectUri: a.redirect_uri, error: "access_denied", state: a.state, iss: SITE_URL,
+  });
+  // Rule 1: the one place plans are decided, and never as an admin.
+  const ent = await getEntitlements(user, null, false);
+  if (!ent.canUseConnector) {
+    return h.html(200, MCPPAGE.renderNotEntitledPage({
+      email: user.email, cancelHref, unconfirmed: user.email_verified !== true,
+    }));
+  }
+  const csrf = MCPOAUTH.consentMac({
+    sessionHash: sha256Hex(parseCookies(req)[SESSION_COOKIE]),
+    clientId: a.client_id, redirectUri: a.redirect_uri, codeChallenge: a.code_challenge,
+    secret: MCP_CONSENT_SECRET, now: Date.now(),
+  });
+  return h.html(200, MCPPAGE.renderConsentPage({
+    email: user.email,
+    clientName: client.client_name || "",
+    returnHost: new URL(a.redirect_uri).host,
+    fields: { ...a, csrf },
+  }));
+}
+
+// POST /oauth/authorize: the member's Allow or Cancel. The only place a code
+// is minted.
+async function mcpAuthorizePost(req, h) {
+  const text = await h.body(MCP_FORM_MAX);
+  const refuse = (message) => h.errorPage(403, "This request was refused", message);
+  // Our own page, by Origin (or Referer). SameSite=Lax already keeps the
+  // session cookie off a cross-site POST; this and the MAC are two more locks.
+  if (!MCPOAUTH.consentOriginOk({
+    origin: req.headers.origin, referer: req.headers.referer, siteUrl: SITE_URL, host: req.headers.host,
+  })) {
+    return refuse("It did not come from CompNinja's own page. Go back to Claude and connect again.");
+  }
+  const sessionToken = parseCookies(req)[SESSION_COOKIE];
+  const user = sessionToken ? await getSessionUser(req) : null;
+  if (!user) return refuse("You are not signed in any more. Go back to Claude and connect again.");
+  if (rateLimited("oauthconsent:" + user.id, 30, MCP_WINDOW_MS)) {
+    return h.errorPage(429, "Too many attempts", "Please wait a few minutes, then connect again from Claude.");
+  }
+  const { params, repeated } = MCPOAUTH.readParams(new URLSearchParams(text));
+  const csrfOk = MCPOAUTH.checkConsentMac(params.csrf, {
+    sessionHash: sha256Hex(sessionToken),
+    clientId: params.client_id, redirectUri: params.redirect_uri, codeChallenge: params.code_challenge,
+    secret: MCP_CONSENT_SECRET, now: Date.now(),
+  });
+  if (!csrfOk) return refuse("This page has expired or was not made for you. Go back to Claude and connect again.");
+  // Everything the GET checked, checked again: the hidden fields are the
+  // browser's, and the client may have been pruned since.
+  const client = await findMcpClient(String(params.client_id || ""));
+  const v = MCPOAUTH.validateAuthorize(params, { client, resource: MCP_RESOURCE, repeated });
+  if (!v.ok && v.fatal) return h.errorPage(400, "This connection link cannot be used", `${v.description} Go back to Claude and connect again.`);
+  if (!v.ok) {
+    return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+      redirectUri: v.redirectUri, error: v.error, description: v.description, state: v.state, iss: SITE_URL,
+    }));
+  }
+  const a = v.value;
+  if (params.decision !== "allow") {
+    return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+      redirectUri: a.redirect_uri, error: "access_denied", state: a.state, iss: SITE_URL,
+    }));
+  }
+  // A fresh answer, never the one the page was drawn with: a plan can lapse
+  // in the fifteen minutes a csrf lives.
+  const ent = await getEntitlements(user, null, false);
+  if (!ent.canUseConnector) {
+    return h.html(403, MCPPAGE.renderNotEntitledPage({
+      email: user.email,
+      cancelHref: MCPOAUTH.authorizeRedirectUrl({ redirectUri: a.redirect_uri, error: "access_denied", state: a.state, iss: SITE_URL }),
+      unconfirmed: user.email_verified !== true,
+    }));
+  }
+  const now = Date.now();
+  // The client is stamped used FIRST, so the day-old-and-unused prune can
+  // never cascade away a consent that was just given.
+  await sbRequest("PATCH", `mcp_clients?client_id=eq.${encodeURIComponent(a.client_id)}`,
+    { last_used_at: isoAt(now) }, { prefer: "return=minimal" });
+  const scope = MCPOAUTH.grantScope(params.private_comps === "1");
+  const grants = await sbRequest("POST", "mcp_grants", {
+    user_id: user.id, client_id: a.client_id, scope,
+    created_at: isoAt(now), expires_at: isoAt(now + MCPOAUTH.GRANT_TTL_MS),
+  }, { prefer: "return=representation" });
+  const grant = grants && grants[0];
+  if (!grant || !grant.id) throw new Error("connector grant insert returned no row");
+  const code = MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.code);
+  await sbRequest("POST", "mcp_codes", {
+    code_hash: MCPOAUTH.hashSecret(code),
+    grant_id: grant.id, user_id: user.id, client_id: a.client_id,
+    redirect_uri: a.redirect_uri, code_challenge: a.code_challenge, scope, resource: a.resource,
+    expires_at: isoAt(now + MCPOAUTH.CODE_TTL_MS), created_at: isoAt(now),
+  }, { prefer: "return=minimal" });
+  // The code rides the redirect: RFC 6749 leaves no other way, and it is
+  // single-use, ten minutes long and useless without the PKCE verifier.
+  return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+    redirectUri: a.redirect_uri, code, state: a.state, iss: SITE_URL,
+  }));
+}
+
+// The client a token or revoke request speaks for: client_secret_basic,
+// client_secret_post, or a public client's bare id. { client } or { error }.
+async function mcpClientFor(req, params) {
+  const basic = MCPOAUTH.parseBasicAuth(req.headers.authorization);
+  const clientId = basic ? basic.clientId : String(params.client_id || "");
+  if (basic && params.client_id && params.client_id !== basic.clientId) return { error: "invalid_request", basic };
+  if (!clientId) return { error: "invalid_client", basic };
+  const client = await findMcpClient(clientId);
+  if (!client) return { error: "invalid_client", basic };
+  if (client.secret_hash) {
+    const secret = basic ? basic.clientSecret : String(params.client_secret || "");
+    if (!secret || !MCPOAUTH.safeEqual(MCPOAUTH.hashSecret(secret), client.secret_hash)) return { error: "invalid_client", basic };
+  }
+  return { client, basic };
+}
+function mcpClientError(h, who) {
+  if (who.error === "invalid_request") return h.json(400, { error: "invalid_request", error_description: "Two different client ids." });
+  // RFC 6749 §5.2: a failed Basic attempt is answered with a Basic challenge.
+  return h.json(401, { error: "invalid_client", error_description: "Unknown client, or a wrong secret." },
+    who.basic ? { "www-authenticate": 'Basic realm="CompNinja"' } : undefined);
+}
+
+// POST /oauth/token: a code, or a refresh token, for a fresh pair.
+async function mcpToken(req, h) {
+  if (req.method !== "POST") { req.resume(); return h.json(405, { error: "invalid_request" }, { allow: "POST" }); }
+  const text = await h.body(MCP_FORM_MAX);
+  const { params, repeated } = h.formOf(text);
+  if (repeated.length) return h.json(400, { error: "invalid_request", error_description: "A parameter was repeated." });
+  const peek = MCPOAUTH.parseBasicAuth(req.headers.authorization);
+  const limitKey = String((peek && peek.clientId) || params.client_id || "").slice(0, 64);
+  if (rateLimited("oauthtok:" + limitKey, 300, MCP_WINDOW_MS)) {
+    return h.json(429, { error: "temporarily_unavailable", error_description: "Too many requests. Please try again shortly." }, { "retry-after": "60" });
+  }
+  const who = await mcpClientFor(req, params);
+  if (!who.client) return mcpClientError(h, who);
+  if (params.grant_type === "authorization_code") return mcpTokenFromCode(h, who.client, params);
+  if (params.grant_type === "refresh_token") return mcpTokenFromRefresh(h, who.client, params);
+  return h.json(400, { error: "unsupported_grant_type" });
+}
+
+const mcpInvalidGrant = (h, description) =>
+  h.json(400, { error: "invalid_grant", error_description: description || "The code or token is invalid, expired or already used." });
+
+async function mcpTokenFromCode(h, client, params) {
+  await pruneExpiredMcpCodes();
+  const code = String(params.code || "");
+  if (!MCPOAUTH.looksLike("code", code)) return mcpInvalidGrant(h);
+  const codeHash = MCPOAUTH.hashSecret(code);
+  const now = Date.now();
+  // Spent atomically: one UPDATE ... WHERE used_at IS NULL RETURNING. Two
+  // racing exchanges cannot both get a row.
+  const spent = await sbRequest("PATCH", `mcp_codes?code_hash=eq.${codeHash}&used_at=is.null`,
+    { used_at: isoAt(now) }, { prefer: "return=representation" });
+  const row = spent && spent[0];
+  if (!row) {
+    // Spent before (or never ours). A second spend means the code leaked, and
+    // whoever holds it may hold what the first spend bought: the grant goes,
+    // and every token with it.
+    const seen = await sbRequest("GET", `mcp_codes?code_hash=eq.${codeHash}&limit=1`);
+    if (seen && seen[0]) {
+      await revokeMcpGrant(seen[0].grant_id);
+      console.warn("Connector code presented twice: its grant was revoked.");
+    }
+    return mcpInvalidGrant(h);
+  }
+  const why =
+    row.client_id !== client.client_id ? "The code was issued to another client."
+    : row.redirect_uri !== String(params.redirect_uri || "") ? "redirect_uri does not match."
+    : !(Date.parse(row.expires_at) > now) ? "The code has expired."
+    : !MCPOAUTH.pkceS256Ok(String(params.code_verifier || ""), row.code_challenge) ? "code_verifier does not match."
+    : (params.resource && params.resource.replace(/\/+$/, "") !== row.resource) ? "Unknown resource."
+    : "";
+  if (why) {
+    // The code is spent either way; a failed exchange leaves its consent
+    // holding nothing, so it goes too rather than sit in Connected apps.
+    await revokeMcpGrant(row.grant_id);
+    return mcpInvalidGrant(h, why);
+  }
+  const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(row.grant_id)}&limit=1`);
+  const grant = grants && grants[0];
+  if (!grant || grant.revoked_at || !(Date.parse(grant.expires_at) > now)
+      || grant.user_id !== row.user_id || grant.client_id !== client.client_id) {
+    return mcpInvalidGrant(h);
+  }
+  return issueMcpTokens(h, grant, row.resource);
+}
+
+async function mcpTokenFromRefresh(h, client, params) {
+  const rt = String(params.refresh_token || "");
+  if (!MCPOAUTH.looksLike("refresh", rt)) return mcpInvalidGrant(h);
+  const rtHash = MCPOAUTH.hashSecret(rt);
+  const now = Date.now();
+  // Rotated atomically, like a code is spent.
+  const rotated = await sbRequest("PATCH",
+    `mcp_tokens?refresh_hash=eq.${rtHash}&rotated_at=is.null&revoked_at=is.null`,
+    { rotated_at: isoAt(now) }, { prefer: "return=representation" });
+  const row = rotated && rotated[0];
+  if (!row) {
+    // Reuse detection: a refresh token already traded in is being traded
+    // again, so one of the two holders is not Claude. The grant goes.
+    const seen = await sbRequest("GET", `mcp_tokens?refresh_hash=eq.${rtHash}&limit=1`);
+    if (seen && seen[0] && seen[0].rotated_at) {
+      await revokeMcpGrant(seen[0].grant_id);
+      console.warn("Connector refresh token replayed: its grant was revoked.");
+    }
+    return mcpInvalidGrant(h);
+  }
+  const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(row.grant_id)}&limit=1`);
+  const grant = grants && grants[0];
+  if (!grant || grant.client_id !== client.client_id || grant.user_id !== row.user_id) {
+    if (grant) await revokeMcpGrant(grant.id);
+    return mcpInvalidGrant(h);
+  }
+  // Refresh does not re-check Pro: a lapse refuses tool calls, and the
+  // connection survives a resubscribe. The grant's own 90 days still hold.
+  if (grant.revoked_at || !(Date.parse(grant.expires_at) > now) || !(Date.parse(row.refresh_expires_at) > now)) {
+    return mcpInvalidGrant(h);
+  }
+  // A narrower scope may be asked for; never a wider one.
+  if (params.scope) {
+    const asked = MCPOAUTH.parseScope(params.scope);
+    if (!asked.ok || asked.scopes.some((s) => !MCPOAUTH.hasScope(grant.scope, s))) {
+      return h.json(400, { error: "invalid_scope" });
+    }
+  }
+  return issueMcpTokens(h, grant, row.resource);
+}
+
+// A new access and refresh token for a live grant. Stored as hashes; the
+// only place either is ever written out is this JSON body.
+async function issueMcpTokens(h, grant, resource) {
+  const now = Date.now();
+  const grantEnds = Date.parse(grant.expires_at);
+  const accessEnds = Math.min(now + MCPOAUTH.ACCESS_TTL_MS, grantEnds);
+  const refreshEnds = Math.min(now + MCPOAUTH.REFRESH_TTL_MS, grantEnds);
+  const access = MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.access);
+  const refresh = MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.refresh);
+  await sbRequest("POST", "mcp_tokens", {
+    grant_id: grant.id, user_id: grant.user_id,
+    access_hash: MCPOAUTH.hashSecret(access), refresh_hash: MCPOAUTH.hashSecret(refresh),
+    scope: grant.scope, resource,
+    access_expires_at: isoAt(accessEnds), refresh_expires_at: isoAt(refreshEnds),
+    created_at: isoAt(now),
+  }, { prefer: "return=minimal" });
+  // Best effort: Connected apps' "last used", nothing decides on it.
+  sbRequest("PATCH", `mcp_grants?id=eq.${encodeURIComponent(grant.id)}`, { last_used_at: isoAt(now) }, { prefer: "return=minimal" })
+    .catch((err) => console.error("Stamping a connector grant's last use failed:", err.message));
+  return h.json(200, MCPOAUTH.tokenResponse({
+    accessToken: access, refreshToken: refresh, scope: grant.scope, expiresInSec: (accessEnds - now) / 1000,
+  }));
+}
+
+// POST /oauth/revoke (RFC 7009). Either token withdraws the whole consent.
+// Answers 200 whether or not the token was ours (§2.2), so it tells nobody
+// which strings are live.
+async function mcpRevoke(req, h) {
+  if (req.method !== "POST") { req.resume(); return h.json(405, { error: "invalid_request" }, { allow: "POST" }); }
+  const text = await h.body(MCP_FORM_MAX);
+  const { params } = h.formOf(text);
+  const peek = MCPOAUTH.parseBasicAuth(req.headers.authorization);
+  const limitKey = String((peek && peek.clientId) || params.client_id || "").slice(0, 64);
+  if (rateLimited("oauthrev:" + limitKey, 300, MCP_WINDOW_MS)) {
+    return h.json(429, { error: "temporarily_unavailable" }, { "retry-after": "60" });
+  }
+  const who = await mcpClientFor(req, params);
+  if (!who.client) return mcpClientError(h, who);
+  const tok = String(params.token || "");
+  const col = MCPOAUTH.looksLike("access", tok) ? "access_hash"
+    : MCPOAUTH.looksLike("refresh", tok) ? "refresh_hash" : "";
+  if (col) {
+    const rows = await sbRequest("GET", `mcp_tokens?${col}=eq.${MCPOAUTH.hashSecret(tok)}&limit=1`);
+    const row = rows && rows[0];
+    if (row) {
+      const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(row.grant_id)}&limit=1`);
+      const grant = grants && grants[0];
+      // A client may only withdraw its own consents.
+      if (grant && grant.client_id === who.client.client_id) await revokeMcpGrant(grant.id);
+    }
+  }
+  return h.json(200, {});
+}
+
+// /mcp. The OAuth half answers here now: no token, or a bad one, is a 401
+// pointing at the protected-resource document, which is how Claude finds
+// where to sign in. Phase 3 fills in the methods; until then a signed-in
+// call is answered "method not found".
+async function mcpEndpoint(req, h) {
+  // The spec's DNS-rebinding rule: a browser page on another origin is
+  // refused. An absent Origin is Anthropic's servers calling ours.
+  if (!MCPOAUTH.mcpOriginAllowed(req.headers.origin, SITE_URL)) {
+    req.resume();
+    return h.json(403, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Origin not allowed." } });
+  }
+  // Bearer only: no cookie, no admin key (rule 1).
+  const who = await userForBearer(req);
+  if (!who) {
+    req.resume();
+    const presented = Boolean(req.headers.authorization);
+    return h.json(401, presented
+      ? { error: "invalid_token", error_description: "The access token is missing, expired or revoked." }
+      : { error: "unauthorized", error_description: "Connect CompNinja in Claude's connector settings." },
+    { "www-authenticate": MCPOAUTH.wwwAuthenticate({ siteUrl: SITE_URL, invalidToken: presented }) });
+  }
+  if (rateLimited("mcp:" + who.user.id, 240, 60 * 1000)) {
+    req.resume();
+    return h.json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Too many requests. Please slow down." } }, { "retry-after": "30" });
+  }
+  if (req.method !== "POST") {
+    req.resume();
+    return h.json(405, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Method not allowed." } }, { allow: "POST" });
+  }
+  const text = await h.body(MCP_BODY_MAX);
+  let msg = null;
+  try { msg = JSON.parse(text); } catch (_) {
+    return h.json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+  }
+  const id = msg && typeof msg === "object" && !Array.isArray(msg) &&
+    (typeof msg.id === "string" || typeof msg.id === "number") ? msg.id : null;
+  // Phase 3: initialize, tools/list, tools/call (mcp.js).
+  return h.json(200, { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+}
+
 // Every request runs inside its own analytics context, so logEvent can say
 // whose visit an event belongs to without 35 call sites passing `req` (see
 // REQUEST_CONTEXT above for why that is the safer shape, not merely the
@@ -23982,6 +24678,12 @@ const server = http.createServer((req, res) =>
   // Must run INSIDE the store, and before any route registers a body
   // listener — see bindRequestListeners for why a plain run() is not enough.
   bindRequestListeners(req);
+  // The Claude connector (2026-12-03): discovery, OAuth and /mcp. After the
+  // headers, the drain count and routeWarm, so every answer here carries the
+  // first, a deploy waits for it, and a consent POST drops the member's
+  // prerendered tabs like any other write. MCP off: these paths fall through
+  // to today's 404.
+  if (MCP_ON && isMcpPath(req.url.split("?")[0])) return handleMcpRoutes(req, res);
   // --- API endpoint ---
   if (req.method === "POST" && req.url === "/api/comps") {
     let body = "";
@@ -24723,7 +25425,20 @@ const server = http.createServer((req, res) =>
       return sendJson(res, 429, { error: "Too many attempts. Please wait a few minutes and try again." });
     }
     const state = crypto.randomBytes(16).toString("hex");
-    res.setHeader("set-cookie", gstateCookie(req, state, 600));
+    // Started from the Claude connector's sign-in page: come back to it. Only
+    // with MCP on, and only a path safeResumePath accepts (our own
+    // /oauth/authorize?..., nothing else), so this is never an open redirect.
+    const resume = MCP_ON
+      ? MCPOAUTH.safeResumePath(new URLSearchParams(req.url.split("?")[1] || "").get("next") || "")
+      : "";
+    // A plain sign-in clears one left over from an abandoned connector flow,
+    // so it lands on "/" as it always has.
+    const staleResume = !resume && parseCookies(req)[OAUTH_RESUME_COOKIE] !== undefined;
+    res.setHeader("set-cookie", resume
+      ? [gstateCookie(req, state, 600), oauthResumeCookie(req, resume, 600)]
+      : staleResume
+        ? [gstateCookie(req, state, 600), oauthResumeCookie(req, "", 0)]
+        : gstateCookie(req, state, 600));
     res.writeHead(302, {
       location: GAUTH.authUrl({ clientId: GOOGLE_OAUTH_CLIENT_ID, redirectUri: oauthRedirectUri(req), state }),
       "cache-control": "no-store",
@@ -24738,8 +25453,13 @@ const server = http.createServer((req, res) =>
     }
     // The one-shot nonce is cleared on every exit, success included.
     const clearState = gstateCookie(req, "", 0);
+    // So is the connector's resume path, when this visit carried one
+    // (2026-12-03). Read once here, and re-checked: a cookie is the browser's.
+    const resumeRaw = parseCookies(req)[OAUTH_RESUME_COOKIE];
+    const resumeTo = MCP_ON ? MCPOAUTH.safeResumePath(resumeRaw || "") : "";
+    const clears = resumeRaw === undefined ? [clearState] : [clearState, oauthResumeCookie(req, "", 0)];
     const fail = () => {
-      res.setHeader("set-cookie", clearState);
+      res.setHeader("set-cookie", clears.length === 1 ? clearState : clears);
       res.writeHead(302, { location: "/?auth=signin&gerr=1", "cache-control": "no-store" });
       res.end();
     };
@@ -24822,8 +25542,9 @@ const server = http.createServer((req, res) =>
       const token = await createSession(user.id);
       // Two cookies in one response — setSessionCookie would REPLACE the
       // state clear, so the two strings ride together as an array.
-      res.setHeader("set-cookie", [clearState, sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000))]);
-      res.writeHead(302, { location: "/", "cache-control": "no-store" });
+      res.setHeader("set-cookie", [...clears, sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000))]);
+      // Back to the connector's consent page when the sign-in started there.
+      res.writeHead(302, { location: resumeTo || "/", "cache-control": "no-store" });
       res.end();
     })().catch((err) => {
       console.error("Google callback failed:", err);
@@ -24972,6 +25693,67 @@ const server = http.createServer((req, res) =>
         console.error("Digest preference save failed:", err.message);
         return sendJson(res, 503, { error: "Couldn't save that preference. Please try again in a minute." });
       }
+    });
+    return;
+  }
+
+  // --- Connected apps (2026-12-03; migration 068) ---------------------------
+  // The Claude connections this account has allowed, and Disconnect. Every
+  // read and write is scoped by the session's own user_id, and an id that is
+  // not theirs matches nothing (no existence oracle). Served whether or not
+  // MCP is on, so rolling the connector back never strands a consent its
+  // member cannot withdraw. DB only (rule 4): no database, or 068 not run,
+  // answers 503 `not_ready`.
+  if (req.url.split("?")[0] === "/api/account/connections" && (req.method === "GET" || req.method === "DELETE")) {
+    (async () => {
+      const user = await requireUser(req, res);
+      if (!user) return;
+      if (!DB_CONFIGURED) {
+        return sendJson(res, 503, { error: "Connected apps aren't available right now.", code: "not_ready" });
+      }
+      const uid = encodeURIComponent(user.id);
+      if (req.method === "GET") {
+        const live = encodeURIComponent(new Date().toISOString());
+        const grants = await sbRequest("GET",
+          `mcp_grants?user_id=eq.${uid}&revoked_at=is.null&expires_at=gt.${live}` +
+          `&select=id,client_id,scope,created_at,last_used_at,expires_at&order=created_at.desc&limit=50`) || [];
+        const ids = [...new Set(grants.map((g) => g.client_id).filter(Boolean))];
+        const clients = ids.length
+          ? await sbRequest("GET", `mcp_clients?client_id=in.(${pgInList(ids)})&select=client_id,client_name`) || []
+          : [];
+        const nameOf = new Map(clients.map((c) => [c.client_id, c.client_name || ""]));
+        // Named fields only: a client id, a secret hash or a token never
+        // leaves here.
+        return sendJson(res, 200, {
+          connections: grants.map((g) => ({
+            id: g.id,
+            name: nameOf.get(g.client_id) || "Claude",
+            private_comps: MCPOAUTH.hasScope(g.scope, "private_comps"),
+            connected_at: g.created_at || null,
+            last_used_at: g.last_used_at || null,
+            expires_at: g.expires_at || null,
+          })),
+        });
+      }
+      const id = new URL(req.url, "http://localhost").searchParams.get("id") || "";
+      if (!isUuidish(id)) return sendJson(res, 400, { error: "Missing or malformed id." });
+      const at = new Date().toISOString();
+      const hit = await sbRequest("PATCH",
+        `mcp_grants?id=eq.${encodeURIComponent(id)}&user_id=eq.${uid}&revoked_at=is.null`,
+        { revoked_at: at }, { prefer: "return=representation" });
+      if (!hit || !hit.length) return sendJson(res, 404, { error: "That connection was not found." });
+      await sbRequest("PATCH",
+        `mcp_tokens?grant_id=eq.${encodeURIComponent(id)}&user_id=eq.${uid}&revoked_at=is.null`,
+        { revoked_at: at }, { prefer: "return=minimal" });
+      dropMcpTokenCache((e) => e.grant.id === id);
+      return sendJson(res, 200, { ok: true });
+    })().catch((err) => {
+      if (res.headersSent) return;
+      if (mcpTablesMissing(err)) {
+        return sendJson(res, 503, { error: "Connected apps aren't switched on yet.", code: "not_ready" });
+      }
+      console.error("Connected apps request failed:", err.message);
+      return sendJson(res, 503, { error: "Connected apps are unavailable right now. Nothing was changed. Please try again in a minute." });
     });
     return;
   }
@@ -31223,6 +32005,10 @@ const server = http.createServer((req, res) =>
         // modal offers the button only where clicking it can succeed (the
         // Buy-button rule). Presentation only — the routes 404 on their own.
         googleAuth: GOOGLE_OAUTH_CONFIGURED,
+        // Whether the Claude connector is switched on here (2026-12-03), so
+        // Settings offers Connected apps only where there can be one.
+        // Presentation only: the routes 404 on their own when it is off.
+        mcp: MCP_ON,
         pro: {
           enabled: on,
           // Checkout and the portal both 503 unless Stripe is configured too,
@@ -37587,6 +38373,13 @@ server.listen(PORT, () => {
     : (EMAIL_FROM && RESEND_API_KEY)
       ? "✉️  Email confirmation ON — reports, firm invitations and deal rooms sent to an address open once its account confirms it (needs migration 062; set EMAIL_VERIFICATION=off to reverse)."
       : "⚠  Email confirmation is ON but outbound mail is not configured (EMAIL_FROM + RESEND_API_KEY): confirm links are written to this log, and a new password account stays unconfirmed until one is opened. Google sign-ins are unaffected.");
+  // The Claude connector (2026-12-03). Loud either way, like the Pro line: it
+  // hands an outside assistant a door into members' accounts.
+  console.log(!MCP_ON
+    ? "🔌 Claude connector off (set MCP=on, after migration 068, to serve /mcp and /oauth/*)."
+    : DB_CONFIGURED
+      ? `🔌 Claude connector ON at ${MCP_RESOURCE} — OAuth at /oauth/*, discovery at /.well-known/oauth-*; needs migration 068 (routes answer 503 not_ready until it runs). Set MCP=off to reverse.`
+      : "⛔ MCP is on but Supabase is NOT configured: the connector's tokens have no file fallback, so /mcp and /oauth/* answer 503 not_ready.");
   console.log(CORPUS_RADIUS
     ? "📍 Corpus radius blend ON — saved deals within 10 miles join CRE reports, 1 mile for houses (set CORPUS_RADIUS=off to disable)."
       + (CORPUS_RADIUS_THIN

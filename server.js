@@ -278,6 +278,11 @@ const EMAILVERIFY = require("./email-verify");
 // tables and the routes (handleMcpRoutes).
 const MCPOAUTH = require("./mcp-oauth");
 const MCPPAGE = require("./mcp-consent-page");
+// ...and /mcp itself: the protocol, the tools and the shapes their answers
+// leave in, pure (mcp.js's header has its rules). The Collateral Check's
+// arithmetic and words, shared with the report and the lender page.
+const MCP = require("./mcp");
+const COLLATERAL = require("./collateral-check");
 const MARKETHERO = require("./market-hero");
 // Which single momentum claim a city's carved map area may make when one
 // city shape holds several markets — see market-area.js's header.
@@ -1780,6 +1785,36 @@ const MCP_RESOURCE = SITE_URL + "/mcp";
 // is the only place the connector runs; the MAC is domain-separated
 // ("mcp-consent:"), so no other use of the key can mint one.
 const MCP_CONSENT_SECRET = SUPABASE_SERVICE_KEY || crypto.randomBytes(32).toString("hex");
+// The connector's three dials (2026-12-03), each validated here and exiting
+// on a value it cannot read (MCP's rule above).
+//   MCP_COLLATERAL (on): the collateral_check tool. It reads a loan a member
+//     typed into Claude, which is a private finance (rule 6), so it can be
+//     switched off without a deploy if that is ever in doubt. Off hides it
+//     from tools/list and refuses a call to it.
+//   MCP_REPORT_WAIT_SECONDS (100): how long one tools/call waits on a search
+//     before answering "running" (the next call joins it). Under the client's
+//     own tool timeout, which is the number to measure at launch.
+//   MCP_DAILY_SEARCHES (40): billed reports one member may start through
+//     Claude per UTC day, beside DAILY_SEARCH_CAP (which Pro skips): an agent
+//     in a loop is the one caller that can spend without a person watching.
+function mcpIntSetting(name, fallback, min, max) {
+  const raw = String(process.env[name] ?? "").trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < min || n > max) {
+    console.error(`⛔ ${name}="${raw}" is not a whole number from ${min} to ${max}`);
+    process.exit(1);
+  }
+  return n;
+}
+const MCP_COLLATERAL_SETTING = String(process.env.MCP_COLLATERAL || "on").trim().toLowerCase();
+if (!["on", "off"].includes(MCP_COLLATERAL_SETTING)) {
+  console.error(`⛔ MCP_COLLATERAL="${MCP_COLLATERAL_SETTING}" is not one of: on, off`);
+  process.exit(1);
+}
+const MCP_COLLATERAL = MCP_COLLATERAL_SETTING === "on";
+const MCP_REPORT_WAIT_SECONDS = mcpIntSetting("MCP_REPORT_WAIT_SECONDS", 100, 1, 600);
+const MCP_DAILY_SEARCHES = mcpIntSetting("MCP_DAILY_SEARCHES", 40, 1, 100000);
 // GUEST_SEARCH_LIMIT: unset/1 = one free search per visitor; any integer N =
 // N free; 0 = sign-in required before any search; "off" = gate disabled
 // entirely, the app behaves exactly as it did before the gate existed. "off"
@@ -24231,7 +24266,34 @@ function handleMcpRoutes(req, res) {
     return MCPOAUTH.readParams(new URLSearchParams(text));
   };
   const empty = (status, headers) => send(status, headers || {}, "");
-  const h = { json, html, redirect, errorPage, body, formOf, empty };
+  // /mcp's progress stream (2026-12-03): openSse's headers, written frame by
+  // frame by the tool that streams. Null once anything has been sent. A write
+  // after the client has gone is dropped, never thrown: the search goes on.
+  const stream = () => {
+    if (res.headersSent) return null;
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    let closed = false;
+    res.on("close", () => { closed = true; });
+    const write = (s) => {
+      if (closed || res.writableEnded) return;
+      try { res.write(s); } catch (_) { closed = true; }
+    };
+    return {
+      write,
+      end: (s) => {
+        if (s) write(s);
+        closed = true;
+        if (!res.writableEnded) { try { res.end(); } catch (_) { /* the client is gone */ } }
+      },
+      onClose: (fn) => res.on("close", fn),
+    };
+  };
+  const h = { json, html, redirect, errorPage, body, formOf, empty, stream };
 
   if (!DB_CONFIGURED) { req.resume(); return notReady(); }
 
@@ -24612,10 +24674,9 @@ async function mcpRevoke(req, h) {
   return h.json(200, {});
 }
 
-// /mcp. The OAuth half answers here now: no token, or a bad one, is a 401
-// pointing at the protected-resource document, which is how Claude finds
-// where to sign in. Phase 3 fills in the methods; until then a signed-in
-// call is answered "method not found".
+// /mcp. No token, or a bad one, is a 401 pointing at the protected-resource
+// document, which is how Claude finds where to sign in. A signed-in call is
+// JSON-RPC (2026-12-03): mcp.js reads and words it, this owns the I/O.
 async function mcpEndpoint(req, h) {
   // The spec's DNS-rebinding rule: a browser page on another origin is
   // refused. An absent Origin is Anthropic's servers calling ours.
@@ -24641,16 +24702,636 @@ async function mcpEndpoint(req, h) {
     req.resume();
     return h.json(405, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Method not allowed." } }, { allow: "POST" });
   }
-  const text = await h.body(MCP_BODY_MAX);
-  let msg = null;
-  try { msg = JSON.parse(text); } catch (_) {
-    return h.json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+  // The spec's version header: absent is the oldest version, unknown a 400.
+  if (!MCP.protocolVersionFromHeader(req.headers["mcp-protocol-version"]).ok) {
+    req.resume();
+    return h.json(400, MCP.rpcError(null, MCP.ERR.INVALID_REQUEST, "Unsupported MCP-Protocol-Version."));
   }
-  const id = msg && typeof msg === "object" && !Array.isArray(msg) &&
-    (typeof msg.id === "string" || typeof msg.id === "number") ? msg.id : null;
-  // Phase 3: initialize, tools/list, tools/call (mcp.js).
-  return h.json(200, { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+  const msg = MCP.parseMessage(await h.body(MCP_BODY_MAX));
+  if (msg.kind === "error") return h.json(msg.status, msg.response);
+  // A notification, or a reply to a request we never send: accepted, with
+  // nothing to answer (the spec's 202).
+  if (msg.kind !== "request") return h.empty(202);
+  const { id, method, params } = msg;
+  if (method === "initialize") return h.json(200, MCP.rpcResult(id, MCP.initializeResult(params)));
+  if (method === "ping") return h.json(200, MCP.rpcResult(id, {}));
+  if (method === "tools/list") {
+    // Rule 1: the plan is getEntitlements', and never as an admin.
+    const ent = await getEntitlements(who.user, null, false);
+    return h.json(200, MCP.rpcResult(id, { tools: MCP.toolsFor(mcpVisibility(who, ent)) }));
+  }
+  if (method === "tools/call") return mcpToolsCall(req, h, who, id, params);
+  return h.json(200, MCP.rpcError(id, MCP.ERR.METHOD_NOT_FOUND, "Method not found"));
 }
+
+// ---------------------------------------------------------------------------
+// The connector's tools (2026-12-03; plan §6). What a tool may SAY is mcp.js's
+// (its header has the rules); this owns the reads, the search and the ledger.
+// Five things hold for every call:
+//   1. The plan is read again on EVERY call (getEntitlements, never as an
+//      admin, never a cookie), so a lapsed member's Claude stops at once.
+//   2. Every answer leaves through MCP.finishToolResult, refusals included:
+//      a result with isError and one plain sentence, never a JSON-RPC error.
+//   3. A value is computed from the served report (after
+//      finishReportForViewer, rule 2) and only then are the rows that may
+//      leave chosen (MCP.egressReport). A stored payload passes
+//      sharedPayloadForReader first, so no NOI or loan term leaves (rule 6).
+//   4. Nothing a member passes is logged: a console line carries the tool's
+//      name and an error's message, never an address or a loan figure.
+//   5. One mcp_calls row per call (the tool, the report id, which is a hash,
+//      and whether it bought a search). MCP_DAILY_SEARCHES reads it.
+// ---------------------------------------------------------------------------
+
+// A run_comp_report search, joined by any call with the same inputs while it
+// runs and answered from memory for ten minutes after (the "running" answer
+// tells Claude to call again). Per process, like every limiter here.
+const mcpReportJobs = new Map();
+const MCP_JOB_KEEP_MS = 10 * 60 * 1000;
+// Searches one member may have running through Claude at once.
+const MCP_JOBS_PER_MEMBER = 3;
+// How often a streamed call hears how far along it is, and the least gap
+// between two notices (a notice's progress must rise each time).
+const MCP_PROGRESS_TICK_MS = 5000;
+const MCP_PROGRESS_GAP_MS = 1000;
+const MCP_KEEPALIVE_MS = 15 * 1000;
+const MCP_NOT_FOUND = "No report with that ref was found for this account. Use list_reports to find it.";
+
+function mcpVisibility(who, ent) {
+  return {
+    // The consent box AND the plan: a lapsed vault hides the tool.
+    privateComps: who.grant.privateComps === true && ent.canUseVault === true,
+    collateral: MCP_COLLATERAL,
+  };
+}
+
+// Never rejects: a ledger that cannot be written must not fail an answer.
+function mcpLedger(who, tool, reportId, billed, ok) {
+  return sbRequest("POST", "mcp_calls", {
+    user_id: who.user.id, grant_id: who.grant.id, tool,
+    report_id: reportId || null, billed: billed === true, ok: ok !== false,
+    created_at: new Date().toISOString(),
+  }, { prefer: "return=minimal" }).catch((err) => console.error("Connector ledger write failed:", err.message));
+}
+
+// Billed searches started through Claude today (UTC). Fails OPEN, the bulk
+// ceiling's rule: one failed count must not lock a paying member out, and
+// MCP_JOBS_PER_MEMBER still bounds what a failure can let through.
+async function mcpBilledToday(userId) {
+  try {
+    const rows = await sbRequest("GET",
+      `mcp_calls?user_id=eq.${encodeURIComponent(userId)}&billed=is.true` +
+      `&created_at=gte.${encodeURIComponent(todayUTC() + "T00:00:00.000Z")}&select=id&limit=${MCP_DAILY_SEARCHES + 1}`);
+    return Array.isArray(rows) ? rows.length : 0;
+  } catch (err) {
+    console.error("Connector daily count failed (allowing the search):", err.message);
+    return 0;
+  }
+}
+
+// How one call answers: plain JSON, or (when the client accepts a stream and
+// sent a progress token) an SSE stream of progress notices that ends with the
+// result. The stream is opened only by a tool that waits on a search.
+function mcpResponder(req, h, id, params) {
+  const token = params && params._meta ? params._meta.progressToken : undefined;
+  const can = MCP.wantsStream(req.headers.accept, params);
+  let s = null;
+  let beat = null;
+  return {
+    open() {
+      if (!can || s) return Boolean(s);
+      s = h.stream();
+      if (!s) return false;
+      s.write(MCP.SSE_PREAMBLE);
+      beat = setInterval(() => s.write(MCP.SSE_KEEPALIVE), MCP_KEEPALIVE_MS);
+      s.onClose(() => clearInterval(beat));
+      return true;
+    },
+    onClose(fn) { if (s) s.onClose(fn); },
+    progress(progress, total, message) {
+      if (s) s.write(MCP.sseFrame(MCP.progressNotification(token, progress, total, message)));
+    },
+    finish(result) {
+      if (!s) return h.json(200, MCP.rpcResult(id, result));
+      clearInterval(beat);
+      return s.end(MCP.sseFrame(MCP.rpcResult(id, result)));
+    },
+  };
+}
+
+async function mcpToolsCall(req, h, who, id, params) {
+  const name = typeof params.name === "string" ? params.name : "";
+  const unknown = () => h.json(200, MCP.rpcError(id, MCP.ERR.INVALID_PARAMS, "Unknown tool."));
+  const listed = MCP.TOOLS.find((t) => t.name === name);
+  if (!listed) return unknown();
+  const checked = MCP.checkArgs(listed, params.arguments);
+  if (!checked.ok) return h.json(200, MCP.rpcError(id, MCP.ERR.INVALID_PARAMS, checked.message));
+  const args = checked.value;
+  const out = mcpResponder(req, h, id, params);
+  // `ledger` false means the call's row is written elsewhere (a search writes
+  // its own when it ends); `log` is the analytics row's dimensions.
+  const ctx = { who, args, out, ent: null, reportId: null, ledger: true, log: {} };
+  let result;
+  try {
+    ctx.ent = await getEntitlements(who.user,
+      name === "run_comp_report" ? reportIdFor({ address: args.address, type: args.property_type }) : null, false);
+    // A tool this grant does not see is unknown, the same answer either way.
+    if (!MCP.toolNamed(name, mcpVisibility(who, ctx.ent))) return unknown();
+    result = ctx.ent.canUseConnector
+      ? await MCP_TOOL_HANDLERS[name](ctx)
+      : MCP.toolError("CompNinja in Claude is part of Pro, and this account does not have Pro right now. Nothing was searched or read.");
+  } catch (err) {
+    console.error(`Connector tool ${name} failed:`, err && err.message);
+    result = MCP.toolError("Something went wrong on CompNinja's side. Please try again in a minute.");
+  }
+  if (ctx.ledger) mcpLedger(who, name, ctx.reportId, false, !result.isError);
+  logEvent("mcp_tool", { source: name, plan: ctx.ent ? ctx.ent.plan : "", ...ctx.log });
+  return out.finish(result);
+}
+
+// --- run_comp_report ---------------------------------------------------------
+
+function mcpJobKey(userId, input) {
+  return JSON.stringify([userId, input.address.toLowerCase(), input.type, input.months, input.txFocus,
+    input.subjectSizeSqft || 0, input.note, input.subjectDetails || {}]);
+}
+
+// Starts the search and registers it before anything is awaited, so a second
+// call in the same tick joins it rather than buying a second search.
+function mcpStartReportJob(key, { who, ent, input, asking, othersRunning }) {
+  const job = {
+    userId: who.user.id, startedAt: Date.now(), done: false, billed: false,
+    state: { phase: "starting", searches: 0, comps: 0 }, listeners: new Set(), settled: null,
+  };
+  const notify = () => { for (const fn of job.listeners) { try { fn(); } catch (_) { /* a closed stream */ } } };
+  mcpReportJobs.set(key, job);
+  job.settled = (async () => {
+    let outcome;
+    try {
+      // Counted now, refused only at the billed start (onBilledStart, below):
+      // a report CompNinja already holds stays free past the cap.
+      const overCap = (await mcpBilledToday(who.user.id)) + othersRunning >= MCP_DAILY_SEARCHES;
+      const { served, searched } = await runCompReport({
+        user: who.user, ent, internal: false, input,
+        onBilledStart: () => {
+          if (overCap) throw Object.assign(new Error("The connector's daily search limit is reached."), { code: "mcp_daily" });
+          job.billed = true;
+          job.state = MCP.trackProgress(job.state, { phase: "start" });
+          notify();
+        },
+        onProgress: (evt) => { job.state = MCP.trackProgress(job.state, evt); notify(); },
+      });
+      const asOf = Date.now();
+      // Filed under the member's recent searches exactly as a search on the
+      // page is (recentPayloadFor), so the ref reopens it on compninja.co.
+      let recentId = null;
+      try {
+        const found = Number(served.subject_size_sqft);
+        const saved = await saveRecentSearch(who.user.id, {
+          address: input.address, property_type: input.type, verifiedKey: "",
+          payload: recentPayloadFor({
+            address: input.address, type: input.type, note: input.note, months: input.months,
+            txFocus: input.txFocus, generatedAt: new Date(asOf).toISOString(),
+            sizeSqft: input.subjectSizeSqft || (found > 0 ? found : null),
+            asking, details: input.subjectDetails,
+          }, served),
+        });
+        recentId = saved ? saved.id : null;
+        logEvent("recent_add", { prop_type: input.type, market: marketOf(input.address), source: "mcp" });
+      } catch (err) {
+        console.error("Connector recent save failed:", err.message);
+      }
+      outcome = { ok: true, value: { served, kind: searched.kind, asOf, recentId } };
+    } catch (err) {
+      if (!["mcp_daily", "daily_cap", "report_limit"].includes(err && err.code)) {
+        console.error("Connector search failed:", err && err.message);
+        logEvent("search_failed", {
+          prop_type: input.type, market: marketOf(input.address), cached: false,
+          source: (err && err.timeoutCause) || "error",
+        });
+      }
+      outcome = { ok: false, error: err };
+    }
+    // The starting call's row, whatever became of that call, and awaited
+    // before the job counts as done so the next count sees it. Billed is
+    // whether the search was bought, which a failure after that still was.
+    await mcpLedger(who, "run_comp_report", input.reportKey, job.billed, outcome.ok);
+    job.done = true;
+    if (!outcome.ok) {
+      if (mcpReportJobs.get(key) === job) mcpReportJobs.delete(key);
+    } else {
+      setTimeout(() => { if (mcpReportJobs.get(key) === job) mcpReportJobs.delete(key); }, MCP_JOB_KEEP_MS).unref();
+    }
+    notify();
+    return outcome;
+  })();
+  return job;
+}
+
+function mcpWait(job, ms) {
+  let timer = null;
+  return Promise.race([
+    job.settled,
+    new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function mcpReportRefusal(err) {
+  const code = err && err.code;
+  if (code === "mcp_daily") {
+    return MCP.toolError(`This account has started ${MCP_DAILY_SEARCHES} new searches through Claude today, which is the daily limit. `
+      + "Reports CompNinja already holds still open at no cost (list_reports, get_report); the limit resets at midnight UTC.");
+  }
+  if (code === "daily_cap") return MCP.toolError("This site has reached its daily search limit. Please try again after midnight UTC.");
+  if (code === "report_limit") return MCP.toolError(err.message);
+  // The same guard /api/comps uses on what a member reads about a failure.
+  return MCP.toolError(clientErrorMessage(err) || "That search did not complete. Please try again.");
+}
+
+async function mcpRunCompReport(ctx) {
+  const { who, ent, args: a, out } = ctx;
+  const type = a.property_type;
+  ctx.log = { prop_type: type, market: marketOf(a.address) };
+  // The report form's rule (2026-11-28): a street with no city is in every
+  // town, and the address is how a building's own sale is matched to it.
+  if (VALUATION.missingCity(a.address)) {
+    return MCP.toolError("Add the city and state to the address, for example: 1200 W Industrial Blvd, Dallas, TX. Nothing was searched.");
+  }
+  if (!providerApiKey()) {
+    console.error(`Connector search refused: the server is missing ${PROVIDER.apiKeyEnv}.`);
+    return MCP.toolError("CompNinja cannot run a search right now. Nothing was searched; please try again later.");
+  }
+  // The page's own defaults: the type's recommended window and twelve comps,
+  // so a report run here and one run on the page share a cache entry.
+  const input = normalizeReportInput({
+    address: a.address, type, note: a.market_note || "",
+    months: a.lookback_months != null ? a.lookback_months : MCP.DEFAULT_LOOKBACK[type],
+    maxComps: 12, txFocus: a.transaction_focus || "both",
+    subjectSizeSqft: a.building_sf, subjectDetails: a.details || {},
+  }, ent, false);
+  ctx.reportId = input.reportKey;
+  const key = mcpJobKey(who.user.id, input);
+  let job = mcpReportJobs.get(key);
+  const joined = Boolean(job);
+  if (!job) {
+    const running = [...mcpReportJobs.values()].filter((j) => j.userId === who.user.id && !j.done).length;
+    if (running >= MCP_JOBS_PER_MEMBER) {
+      return MCP.toolError(`${MCP_JOBS_PER_MEMBER} searches are already running for this account through Claude. Wait for one to finish, then try again. Nothing was searched.`);
+    }
+    job = mcpStartReportJob(key, { who, ent, input, asking: a.asking_price, othersRunning: running });
+    ctx.ledger = false;
+  }
+
+  // Progress, when the client asked for it: elapsed seconds since the search
+  // began, a phase and counts (mcp.js rule 5), on a tick and on a change.
+  let stop = () => {};
+  if (!job.done && out.open()) {
+    let last = null;
+    let lastAt = 0;
+    const send = () => {
+      const f = MCP.progressFigures(last, (Date.now() - job.startedAt) / 1000, searchPaceNow().typical_ms / 1000);
+      if (last !== null && f.progress <= last) return;
+      last = f.progress;
+      lastAt = Date.now();
+      const state = joined && job.state.phase === "starting" ? { phase: "joined" } : job.state;
+      out.progress(f.progress, f.total, MCP.progressMessage(state));
+    };
+    send();
+    const tick = setInterval(send, MCP_PROGRESS_TICK_MS);
+    const onChange = () => { if (Date.now() - lastAt >= MCP_PROGRESS_GAP_MS) send(); };
+    job.listeners.add(onChange);
+    stop = () => { clearInterval(tick); job.listeners.delete(onChange); };
+    out.onClose(stop);
+  }
+  let settled;
+  try {
+    settled = await mcpWait(job, MCP_REPORT_WAIT_SECONDS * 1000);
+  } finally {
+    stop();
+  }
+  if (!settled) {
+    const { data, summary } = MCP.runningResult({ address: input.address, propertyType: type, retryAfterSeconds: 30 });
+    return MCP.finishToolResult({ ...data, report_id: input.reportKey, as_of: Date.now() }, { summary });
+  }
+  if (!settled.ok) return mcpReportRefusal(settled.error);
+  const { served, kind, asOf, recentId } = settled.value;
+  ctx.log.cached = joined || kind !== "fresh";
+  const netLease = VALUATION.isNetLease(input.type, input.subjectDetails);
+  // The same options a bulk row's value takes (runBulkItem), so the figure
+  // here, on the reopened report and on a bulk row are one number.
+  const valued = input.txFocus === "leases" ? null : BULK.valueFromReport(served, {
+    subjectSizeSqft: input.subjectSizeSqft, asOf, note: input.note, propertyType: input.type,
+    askingPrice: a.asking_price, address: input.address, txFocus: input.txFocus, netLease,
+    ownSaleOff: !OWN_SALE,
+  });
+  const shown = MCP.egressReport(served, { keepOwn: mcpVisibility(who, ent).privateComps });
+  const { data, summary } = MCP.shapeReport({
+    report: served, shown, valued,
+    ctx: { address: input.address, propertyType: input.type, txFocus: input.txFocus, months: input.months, netLease, servedFromCache: kind !== "fresh" },
+  });
+  return MCP.finishToolResult({
+    ...data, report_id: input.reportKey, as_of: asOf,
+    ref: MCP.refOf("recent", recentId), open_url: MCP.openUrlFor(SITE_URL, "recent", recentId),
+  }, { summary });
+}
+
+// --- a stored report (get_report, collateral_check) -------------------------
+
+function mcpShareRefusal(share, decision) {
+  if (decision.reason === "revoked") return "This report link was turned off by the person who sent it.";
+  // The address is not read back: the answer goes to Anthropic, not the page.
+  if (decision.reason === "verify_required") return "Confirm this account's email address on compninja.co to open reports shared with it.";
+  if (share.visibility === "org") return "This report was shared with a firm, and this account is not a member of it.";
+  return "This report was shared with specific people, and this account is not one of them.";
+}
+
+// A ref, opened and valued. Returns { error } or { bulk } or the report with
+// its value. Every read is scoped to the caller (another member's ref is "not
+// found"); a share is decided by report-access.js afresh on every call (rule
+// 5). Its view is not stamped: the member read it in Claude, not on the page.
+async function mcpOpenStored(who, ent, refText) {
+  const ref = MCP.parseRef(refText);
+  if (!ref) return { error: "That ref is not one CompNinja made. Use list_reports to find the report." };
+  if (ref.kind === "bulk") return { bulk: ref };
+  const ownScope = mcpVisibility(who, ent).privateComps;
+  let payload = null;
+  let keepOwn = ownScope;
+  let fallback = {};
+  if (ref.kind === "recent" || ref.kind === "property") {
+    const row = ref.kind === "recent"
+      ? await getRecentItem(who.user.id, ref.id)
+      : await getPortfolioItem(who.user.id, ref.id);
+    if (!row) return { error: MCP_NOT_FOUND };
+    if (!row.payload) {
+      return { error: "That report is past the last 10 CompNinja keeps in full. Run it again with run_comp_report; a search CompNinja ran recently comes back at no cost." };
+    }
+    payload = row.payload;
+    fallback = { address: row.address, type: row.property_type };
+  } else {
+    const rec = await getShareRecord(ref.id);
+    if (!rec) return { error: MCP_NOT_FOUND };
+    const orgIds = rec.share.visibility === "org" ? await activeOrgIdsFor(who.user) : [];
+    const decision = SHAREACCESS.canReadShare({ share: rec.share, viewers: rec.viewers, user: who.user, orgIds });
+    if (!decision.ok) return { error: mcpShareRefusal(rec.share, decision) };
+    payload = rec.payload;
+    // Only the sharer's own comps, and only to the sharer.
+    keepOwn = ownScope && rec.share.user_id != null && String(rec.share.user_id) === String(who.user.id);
+  }
+  const safe = sharedPayloadForReader(payload);
+  const meta = safe && safe.meta && typeof safe.meta === "object" ? safe.meta : {};
+  const report = safe && safe.data;
+  if (!report || typeof report !== "object" || !Array.isArray(report.comps)) {
+    return { error: "That report has no saved contents to read. Run it again with run_comp_report." };
+  }
+  const address = String(meta.address || fallback.address || "");
+  const type = String(meta.type || fallback.type || "");
+  const subject = meta.subject && typeof meta.subject === "object" ? meta.subject : {};
+  const details = subject.details && typeof subject.details === "object" ? subject.details : {};
+  const curation = meta.curation && typeof meta.curation === "object" ? meta.curation : {};
+  const txFocus = ["sales", "leases"].includes(meta.txFocus) ? meta.txFocus : "both";
+  const generated = Date.parse(meta.generatedAt);
+  const asOf = Number.isFinite(generated) ? generated : Date.now();
+  const netLease = VALUATION.isNetLease(type, details);
+  // The page's inputs for the page's figure, the member's own-sale switch
+  // included. Their exclusions and added comps are not applied (the tool's
+  // description says so), and the NOI is already gone (sharedPayloadForReader).
+  const valued = txFocus === "leases" ? null : BULK.valueFromReport(report, {
+    subjectSizeSqft: Number(subject.sizeMin) > 0 ? Number(subject.sizeMin) : null,
+    asOf, note: meta.note || "", propertyType: type, askingPrice: subject.priceMin,
+    address, addressTyped: meta.addressTyped, txFocus, netLease,
+    ownSaleOff: !OWN_SALE || curation.ownSaleOff === true,
+  });
+  const count = (v) => (Array.isArray(v) ? v.length : 0);
+  return {
+    ref, report, valued, keepOwn, address, type, txFocus, netLease, asOf,
+    months: meta.months, edits: count(curation.excluded) + count(curation.added),
+    reportId: address && type ? reportIdFor({ address, type }) : null,
+  };
+}
+
+async function mcpBulkAnswer(ctx, ref) {
+  const uid = ctx.who.user.id;
+  const job = await reapStalledBulkJob(uid, await getBulkJob(uid, ref.id));
+  if (!job) return MCP.toolError(MCP_NOT_FOUND);
+  const items = (await listBulkItems(uid, job.id)).map(bulkItemRow);
+  ctx.log = { prop_type: job.property_type };
+  const { data, summary } = MCP.shapeBulk({ job: bulkJobRow(job), items, progress: await bulkProgressFor(job, items) });
+  return MCP.finishToolResult({
+    ...data, report_id: null, as_of: job.finished_at || Date.now(),
+    ref: MCP.refOf("bulk", job.id), open_url: MCP.openUrlFor(SITE_URL, "bulk", job.id),
+  }, { summary });
+}
+
+async function mcpGetReport(ctx) {
+  const got = await mcpOpenStored(ctx.who, ctx.ent, ctx.args.ref);
+  if (got.error) return MCP.toolError(got.error);
+  if (got.bulk) return mcpBulkAnswer(ctx, got.bulk);
+  ctx.reportId = got.reportId;
+  ctx.log = { prop_type: got.type, cached: true };
+  const { data, summary } = MCP.shapeReport({
+    report: got.report, shown: MCP.egressReport(got.report, { keepOwn: got.keepOwn }), valued: got.valued,
+    ctx: { address: got.address, propertyType: got.type, txFocus: got.txFocus, months: got.months, netLease: got.netLease, servedFromCache: true },
+  });
+  const lines = [summary];
+  if (got.edits) {
+    lines.push(`The member edited this report on the page (${got.edits} comp${got.edits === 1 ? "" : "s"} excluded or added); `
+      + "those edits are not applied here, so these are the figures as searched.");
+  }
+  return MCP.finishToolResult({
+    ...data, kind: "report", bulk: null, report_id: got.reportId, as_of: got.asOf,
+    ref: MCP.refOf(got.ref.kind, got.ref.id), open_url: MCP.openUrlFor(SITE_URL, got.ref.kind, got.ref.id),
+  }, { summary: lines.join("\n") });
+}
+
+// --- collateral_check -----------------------------------------------------------
+//
+// The loan, price and limit a member types into Claude are private finances
+// (rule 6): they are read here, answered, and dropped. Nothing below stores,
+// logs or forwards them; the ledger row is the tool's name and the report id.
+async function mcpCollateralCheck(ctx) {
+  const a = ctx.args;
+  const got = await mcpOpenStored(ctx.who, ctx.ent, a.report_ref);
+  if (got.error) return MCP.toolError(got.error);
+  if (got.bulk) return MCP.toolError("collateral_check reads one report: use a recent:, property: or share: ref (each row of a bulk run carries one).");
+  ctx.reportId = got.reportId;
+  ctx.log = { prop_type: got.type };
+  const envelope = {
+    report_id: got.reportId, as_of: got.asOf,
+    ref: MCP.refOf(got.ref.kind, got.ref.id), open_url: MCP.openUrlFor(SITE_URL, got.ref.kind, got.ref.id),
+  };
+  const v = got.valued;
+  // The report's own answer: a rent or a cap rate is not a dollar value.
+  if (got.txFocus === "leases") return MCP.toolError("That report is a leases-only search, so it has no sale value to read a loan against.", envelope);
+  if (got.netLease) {
+    return MCP.toolError("A net-leased property is valued on its NOI, which never leaves the member's browser, so this report has no dollar value "
+      + "to read a loan against here. The Collateral Check on the report page reads it.", envelope);
+  }
+  if (!v || !(Number(v.value_likely) > 0)) {
+    return MCP.toolError("That report has no dollar value to read a loan against (no priced sale comps, or no building size).", envelope);
+  }
+  // The figures the report quotes (shapeReport's), never a fourth.
+  const hero = (x) => (Number(x) > 0 ? VALUATION.heroRound(Number(x)) : null);
+  const money = MCP.moneyIn(got.report.currency);
+  const loan = { loan: a.loan_amount, price: a.purchase_price, limitPct: a.ltv_limit_pct };
+  const s = COLLATERAL.summarize({ ...loan, value: { low: hero(v.value_low), likely: hero(v.value_likely), high: hero(v.value_high) } });
+  let compsOnly = null;
+  if (v.own_sale && v.own_sale.anchored && Number(v.comps_likely) > 0) {
+    const cs = COLLATERAL.summarize({ ...loan, value: { low: hero(v.comps_low), likely: hero(v.comps_likely), high: hero(v.comps_high) } });
+    compsOnly = { s: cs, d: COLLATERAL.describe(cs, { money }) };
+  }
+  const { data, summary } = MCP.shapeCollateral({ s, d: COLLATERAL.describe(s, { money }), compsOnly, address: got.address });
+  return MCP.finishToolResult({ ...data, ...envelope }, { summary });
+}
+
+// --- list_reports ------------------------------------------------------------------
+
+async function mcpListReports(ctx) {
+  const a = ctx.args;
+  const user = ctx.who.user;
+  const want = a.source || "all";
+  const q = String(a.query || "").trim().toLowerCase();
+  const limit = a.limit || 20;
+  const items = [];
+  const unavailable = [];
+  const item = (kind, source, id, fields) => ({
+    ref: MCP.refOf(kind, id), source, ...fields, open_url: MCP.openUrlFor(SITE_URL, kind, id),
+  });
+  const metaOf = (payload) => (payload && payload.meta && typeof payload.meta === "object" ? payload.meta : {});
+  // Each source on its own: one that cannot be read is named, never an error.
+  const take = async (source, read) => {
+    if (want !== "all" && want !== source) return;
+    try {
+      items.push(...await read());
+    } catch (err) {
+      console.error(`Connector list_reports (${source}) failed:`, err.message);
+      unavailable.push(source);
+    }
+  };
+  await Promise.all([
+    take("recent", async () => (await listRecents(user.id)).map((r) => item("recent", "recent", r.id, {
+      address: r.address || "", property_type: r.property_type || "", date: r.updated_at || r.created_at || null,
+    }))),
+    take("properties", async () => (await listPortfolio(user.id)).map((r) => item("property", "properties", r.id, {
+      address: r.address || "", property_type: r.property_type || "", date: r.updated_at || r.created_at || null,
+    }))),
+    take("shared_with_me", async () => (await listSharesForViewer(user))
+      .filter((v) => v && v.shared_reports && !v.shared_reports.revoked_at)
+      .map((v) => {
+        const m = metaOf(v.shared_reports.payload);
+        return item("share", "shared_with_me", v.share_id, {
+          address: String(m.address || ""), property_type: String(m.type || ""), date: v.invited_at || v.shared_reports.created_at || null,
+        });
+      })),
+    take("my_shares", async () => (await listSharesForOwner(user.id))
+      .filter((s) => s && !s.revoked_at)
+      .map((s) => {
+        const m = metaOf(s.payload);
+        return item("share", "my_shares", s.id, {
+          address: String(m.address || ""), property_type: String(m.type || ""), date: s.created_at || null,
+          visibility: s.visibility === "public" ? "public" : s.visibility === "org" ? "firm" : "invited",
+        });
+      })),
+    take("bulk", async () => (await listBulkJobs(user.id)).map((j) => item("bulk", "bulk", j.id, {
+      address: "", label: j.label || null, property_type: j.property_type || "", status: j.status || "",
+      total: Number(j.total) || 0, date: j.created_at || null,
+    }))),
+  ]);
+  const matched = items
+    .filter((it) => !q || String(it.address || "").toLowerCase().includes(q) || String(it.label || "").toLowerCase().includes(q))
+    .sort((x, y) => String(y.date || "").localeCompare(String(x.date || "")));
+  const shown = matched.slice(0, limit);
+  const lines = [`${shown.length} of ${matched.length} item${matched.length === 1 ? "" : "s"}`
+    + (q ? " matching that text" : "") + ". Open one with get_report and its ref."];
+  if (unavailable.length) lines.push(`Could not read: ${unavailable.join(", ")}. Try again in a minute.`);
+  return MCP.finishToolResult({ items: shown, unavailable, report_id: null, as_of: Date.now() }, { summary: lines.join("\n") });
+}
+
+// --- list_my_comps -----------------------------------------------------------------
+//
+// The member's OWN book only: broker_comps by user_id (ownCompsQuery), never
+// org_comps, so a colleague's shared deal is not listed (rule 3; plan §8). The
+// tool exists for a grant only with the private_comps scope (mcpVisibility).
+async function mcpListMyComps(ctx) {
+  const a = ctx.args;
+  const uid = ctx.who.user.id;
+  let market = "";
+  if (a.market) {
+    market = canonicalMarket(a.market);
+    if (!market) return MCP.toolError("Give the market as 'City, ST', for example 'Boise, ID'.");
+  }
+  ctx.log = { prop_type: a.property_type || "" };
+  const rows = await sbRequest("GET", ownCompsQuery(uid, { market, type: a.property_type || "", limit: VAULT_READ_MAX }));
+  const all = Array.isArray(rows) ? rows : [];
+  const tx = a.transaction || "any";
+  // deal_date is a yyyy-mm-dd, so the window compares as text; an undated
+  // comp is outside every window, the report blend's rule.
+  const cutoff = a.months ? new Date(Date.now() - a.months * 31 * 24 * 3600 * 1000).toISOString().slice(0, 10) : "";
+  const kept = all.filter((c) => {
+    const lease = String((c && c.transaction) || "").toLowerCase().startsWith("lease");
+    if ((tx === "sale" && lease) || (tx === "lease" && !lease)) return false;
+    return !cutoff || Boolean(c.deal_date && String(c.deal_date) >= cutoff);
+  });
+  const page = kept.slice(0, a.limit || 50);
+  // The vault page's own read shape (vaultReadPayload), then mcp.js's
+  // allowlist: no notes, no plumbing.
+  const applied = (await attachPropertyCoords(uid, page, { backfill: false })).map((c) => BFACTS.applyFacts(c, c && c.facts));
+  const comps = VAULTAPI.toApiComps(applied).map(MCP.pickCompFields);
+  const lines = [`${comps.length} of ${kept.length} of the member's own comp${kept.length === 1 ? "" : "s"}${market ? ` in ${market}` : ""}, newest first.`];
+  if (all.length >= VAULT_READ_MAX) lines.push(`Only the newest ${VAULT_READ_MAX} were read; narrow by market or type to see the rest.`);
+  return MCP.finishToolResult({ comps, total: kept.length, market: market || null, report_id: null, as_of: Date.now() }, { summary: lines.join("\n") });
+}
+
+// --- bulk_value --------------------------------------------------------------------
+//
+// startBulkJob, the /bulk route's own start: one live run per member,
+// BULK_DAILY_ADDRESSES, the 50-address cap. Its rows are billed by the bulk
+// worker and counted by that ceiling, not by MCP_DAILY_SEARCHES.
+async function mcpBulkValue(ctx) {
+  const { who, ent, args: a } = ctx;
+  ctx.log = { prop_type: a.property_type };
+  if (!ent.canBulkValue) return MCP.toolError("Valuing a list of addresses is part of Pro. Nothing was started.");
+  if (rateLimited("mcpbulk:" + who.user.id, 5, 10 * 60 * 1000)) {
+    return MCP.toolError("Several bulk runs were started just now. Wait a few minutes, then try again. Nothing was started.");
+  }
+  let usedBefore = null;
+  try { usedBefore = await bulkAddressesUsedToday(who.user.id, BULK_DAILY_ADDRESSES); } catch (_) { usedBefore = null; }
+  const started = await startBulkJob(who.user, ent, {
+    // One address per line, whatever commas it holds (bulk.js's rule).
+    text: a.addresses.map((x) => String(x).replace(/[\r\n]+/g, " ").trim()).join("\n"),
+    type: a.property_type,
+    months: a.lookback_months != null ? a.lookback_months : MCP.DEFAULT_LOOKBACK[a.property_type],
+    note: a.market_note || "", label: a.label || "", txFocus: a.transaction_focus || "both",
+  });
+  const b = started.body || {};
+  const refused = (Array.isArray(b.skipped) ? b.skipped : []).map((s) => ({
+    line: Number(s.line) || null, address: String(s.address || "").slice(0, 200), reason: String(s.reason || ""),
+  }));
+  if (started.status !== 200) {
+    return MCP.toolError(b.error || "That run could not be started.", {
+      refused, left_today: Number.isFinite(b.left_today) ? b.left_today : null,
+      ref: b.job ? MCP.refOf("bulk", b.job.id) : null,
+    });
+  }
+  const total = Number(b.job.total) || 0;
+  const minutes = Math.max(1, Math.ceil(Math.ceil(total / BULK_CONCURRENCY) * (await typicalSearchMs()) / 60000));
+  const summary = `Started a bulk run of ${total} address${total === 1 ? "" : "es"} (${b.job.property_type})`
+    + (refused.length ? `; ${refused.length} line${refused.length === 1 ? " was" : "s were"} not an address and left out` : "")
+    + `. It takes about ${minutes} minute${minutes === 1 ? "" : "s"}. Follow it with get_report and ref bulk:${b.job.id}.`;
+  return MCP.finishToolResult({
+    total, refused, estimated_minutes: minutes,
+    left_today: usedBefore == null ? null : Math.max(0, BULK_DAILY_ADDRESSES - usedBefore - total),
+    report_id: null, as_of: Date.now(),
+    ref: MCP.refOf("bulk", b.job.id), open_url: MCP.openUrlFor(SITE_URL, "bulk", b.job.id),
+  }, { summary });
+}
+
+const MCP_TOOL_HANDLERS = {
+  run_comp_report: mcpRunCompReport,
+  get_report: mcpGetReport,
+  list_reports: mcpListReports,
+  list_my_comps: mcpListMyComps,
+  collateral_check: mcpCollateralCheck,
+  bulk_value: mcpBulkValue,
+};
 
 // Every request runs inside its own analytics context, so logEvent can say
 // whose visit an event belongs to without 35 call sites passing `req` (see
@@ -38380,6 +39061,9 @@ server.listen(PORT, () => {
     : DB_CONFIGURED
       ? `🔌 Claude connector ON at ${MCP_RESOURCE} — OAuth at /oauth/*, discovery at /.well-known/oauth-*; needs migration 068 (routes answer 503 not_ready until it runs). Set MCP=off to reverse.`
       : "⛔ MCP is on but Supabase is NOT configured: the connector's tokens have no file fallback, so /mcp and /oauth/* answer 503 not_ready.");
+  if (MCP_ON) {
+    console.log(`🔌 Connector tools: collateral_check ${MCP_COLLATERAL ? "ON" : "off"} (MCP_COLLATERAL); a report waits ${MCP_REPORT_WAIT_SECONDS}s before answering "running" (MCP_REPORT_WAIT_SECONDS); ${MCP_DAILY_SEARCHES} billed reports a member a day through Claude (MCP_DAILY_SEARCHES).`);
+  }
   console.log(CORPUS_RADIUS
     ? "📍 Corpus radius blend ON — saved deals within 10 miles join CRE reports, 1 mile for houses (set CORPUS_RADIUS=off to disable)."
       + (CORPUS_RADIUS_THIN

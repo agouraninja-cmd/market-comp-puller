@@ -1,7 +1,7 @@
 // The Claude connector's authorization server, actually running: a real
 // server.js against the stand-in database, walked through discovery,
 // registration, sign-in, consent, the code exchange, refresh, revocation and
-// the 401 /mcp answers before Phase 3 gives it any methods.
+// the 401 /mcp answers. The tools themselves are mcp-tools-run.test.js's.
 //
 // WHY THIS EXISTS. mcp-oauth.test.js proves the rules; what it cannot prove is
 // the wiring, and the wiring is where an authorization server goes wrong: a
@@ -404,10 +404,17 @@ test("the authorization server, end to end", async (t) => {
     assert.ok(!dump.includes(tokens.access_token) && !dump.includes(tokens.refresh_token), "no raw token at rest");
   });
 
-  await t.test("/mcp: a good token is answered; Phase 3 has no methods yet", async () => {
+  await t.test("/mcp: a good token is answered with the tools its grant sees", async () => {
     const r = await mcp(tokens.access_token);
     assert.equal(r.status, 200, r.text);
-    assert.deepEqual(r.json(), { jsonrpc: "2.0", id: 7, error: { code: -32601, message: "Method not found" } });
+    const body = r.json();
+    assert.equal(body.jsonrpc, "2.0");
+    assert.equal(body.id, 7);
+    // A tester with the private-comps box ticked sees every tool.
+    assert.deepEqual(body.result.tools.map((x) => x.name).sort(),
+      ["bulk_value", "collateral_check", "get_report", "list_my_comps", "list_reports", "run_comp_report"]);
+    const unknown = await mcp(tokens.access_token, { body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "resources/list" }) });
+    assert.deepEqual(unknown.json(), { jsonrpc: "2.0", id: 8, error: { code: -32601, message: "Method not found" } });
     const get = await mcp(tokens.access_token, { method: "GET" });
     assert.equal(get.status, 405);
     const evil = await mcp(tokens.access_token, { headers: { origin: "https://evil.example" } });

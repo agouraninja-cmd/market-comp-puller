@@ -357,6 +357,9 @@ function computeEntitlements({ user, subscription, purchase, usage, reportId, no
       canExploreAddresses: true,
       canBulkValue: true,
       bulkMaxAddresses: PRO_BULK_MAX_ADDRESSES,
+      // Connecting Claude to the account (2026-12-03), beside bulk valuation:
+      // each report Claude runs is a billed search, so it is Pro's alone.
+      canUseConnector: true,
       // Search demand rides with it: the team has to be able to see the number
       // a subscriber sees, or the one figure nobody can sanity-check is the
       // one being sold.
@@ -406,6 +409,9 @@ function computeEntitlements({ user, subscription, purchase, usage, reportId, no
       // an unmetered invoice to whoever finds the endpoint.
       canBulkValue: false,
       bulkMaxAddresses: 0,
+      // FALSE for bulk valuation's reason (2026-12-03): the Claude connector
+      // did not exist before the tier, and every report it runs is billed.
+      canUseConnector: false,
       // FALSE, for the vault's reason rather than the Explorer's: "pre-Pro
       // behavior" means giving back what a visitor USED TO HAVE, and search
       // demand was never free because it did not exist. It also reports this
@@ -515,6 +521,7 @@ function computeEntitlements({ user, subscription, purchase, usage, reportId, no
       //     direction is unchanged and still tested.
       canBulkValue: true,
       bulkMaxAddresses: PRO_BULK_MAX_ADDRESSES,
+      canUseConnector: true,
       canSeeSearchDemand: true,
       canTrackPermits: true,
       broker: true,
@@ -564,6 +571,7 @@ function computeEntitlements({ user, subscription, purchase, usage, reportId, no
       canExploreAddresses: true,
       canBulkValue: true,
       bulkMaxAddresses: PRO_BULK_MAX_ADDRESSES,
+      canUseConnector: true,
       canSeeSearchDemand: true,
       canTrackPermits: true,
       broker: true,
@@ -674,6 +682,10 @@ function computeEntitlements({ user, subscription, purchase, usage, reportId, no
     // them. Selling it per-report would just be selling Pro once.
     canBulkValue: pro,
     bulkMaxAddresses: pro ? PRO_BULK_MAX_ADDRESSES : 0,
+    // The Claude connector (2026-12-03): Pro, for bulk valuation's reason.
+    // Not `reportUnlocked` (it runs reports on any address) and not `broker`
+    // (a vault_beta grant opens the vault and none of Pro's searches).
+    canUseConnector: pro,
     // Pro, and deliberately NOT `reportUnlocked`. The same rule that keeps the
     // Address Explorer out of a single-report purchase decides this: a $39
     // unlock buys one property's history, and a market's search demand is not

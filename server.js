@@ -31286,6 +31286,9 @@ const server = http.createServer((req, res) =>
           // response reveals a nav link and a paste box that answers 403.
           canBulkValue: ent.canBulkValue === true,
           bulkMaxAddresses: ent.bulkMaxAddresses,
+          // Connecting Claude (2026-12-03). Presentation only, like the rest:
+          // the connector re-resolves entitlements on every call.
+          canUseConnector: ent.canUseConnector === true,
           // Presentation only, like canUseVault: the POST /api/portfolio
           // route re-resolves entitlements, so editing this response
           // relabels the desk and unlocks nothing.

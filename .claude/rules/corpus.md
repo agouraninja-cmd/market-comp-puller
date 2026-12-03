@@ -544,11 +544,40 @@ paths:
       lender, because it says WHICH reports to trust.
     - **The confidence grade's table** is in flow 3m (High 26 reports,
       median miss 18%, 58% within 20%; Low 72, 34% and 19%).
-    - **A records-first prompt is ready and not run**: `PROMPT_EXPERIMENTS`
-      `records` asks the search to price comps from county recorder,
-      assessor and transfer-tax records first and to use asking prices only
-      when fewer than three closings are found. It needs a deploy (or a
-      search key in the session) before `node scripts/truth-test.js
-      --experiment records` can measure it against a control pass.
+    - **The records-first prompt was run and did not help (2026-12-03,
+      after the merge of #536).** `PROMPT_EXPERIMENTS.records` asked the
+      search to price comps from county recorder, assessor and transfer-tax
+      pages first and to use asking prices only when it found fewer than
+      three closings. One fresh pass of it against a fresh control pass the
+      same hour, scored with the same math: comps only, median 27.3% against
+      28.0%, capped mean 34.9% against 34.7%, closer on 18 buildings and
+      further on 17 (two control passes beat each other on 19 and 20). It
+      found FEWER public-record comps (4 against 6) and as many asking
+      prices (59 against 65): the search does not reach county sale records
+      when asked to, so this is a failed mechanism, not a near miss, and the
+      block was deleted. Its billed calls were 49 against 50 ($0.59 against
+      $0.57).
+    - **Two searches pooled are not worth it either**: replaying every pair
+      of the five saved passes of each building with the two searches'
+      comps pooled (deduplicated by address) moved the median miss 28.0% ->
+      27.0% and the capped mean 34.9% -> 33.9%, for twice the spend and the
+      wait. The searches share one blind spot. This agrees with
+      `PARALLEL_SEARCH`'s two live measurements (search-pipeline.md).
+    - **What is left is the data, not the math or the prompt.** On this set
+      every further weighting tried (asking prices discounted 10-15%,
+      distance free pass 1-5 miles, a steeper size penalty, condition words
+      in the notes, shrinking toward the model's own average) moved the
+      median by under two points in mixed directions, and the one that
+      looked best here (a steeper size penalty) was worse on the corpus lab.
+      Two signals held WITHIN reports and would need the subject's own
+      attributes to use: an industrial comp with a clear height of 24 ft or
+      more was closer than its report's others in 16 of 21 reports, and a
+      leased or net-leased comp in 31 of 52. The report does not carry the
+      subject's clear height, class or occupancy. And recorded prices are
+      reachable only from the source: Florida (13 of the 47 test buildings)
+      publishes every recorded sale with price and use code in its
+      Department of Revenue sales file, and Maricopa County (5 of them) in
+      its sales affidavits; a comp source built on those would be the first
+      comps the search does not have to find.
   - Tests: `test/truth-test.test.js` (the pure half; requiring the script
     runs nothing).

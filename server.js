@@ -10397,20 +10397,9 @@ const PROMPT_EXPERIMENTS = {
     `2. Same price tier of location. Neighbouring cities can trade at very different prices per square foot (an affluent or coastal suburb against the inland logistics town beside it). Prefer a sale in the target's own city, or in a neighbouring area that trades at the same price level, over a nearer sale across such a line. When you must use a cheaper or pricier area, say so in "summary".`,
     `3. Closed sales first. An asking price is the seller's hope, not a sale. Use closed sales of comparable buildings first, and include an active listing only when fewer than 3 such closed sales can be found; date it "Active" or "Listed Mon YYYY" as the date rules say.`,
   ].join("\n"),
-  // 2026-12-03 (the owner: improve the valuation "without relying on listings
-  // and news"). Of 597 sale comps in 135 saved truth-test reports, 23 were
-  // public records or verified deals; 388 were listings (189 of them asking
-  // prices) and 171 news. A report whose comps were all listings missed by a
-  // median 42%, one led by closings by 23%. This asks the search to tie each
-  // sale to the county's own record. Not yet run: it needs a deploy (the
-  // truth test calls the live server) or a local server with the search key.
-  records: [
-    `RECORDED SALES FIRST (this sharpens the comp rules above and relaxes none of them):`,
-    `1. Price a comp from a CLOSED sale you can tie to a public record: a county property appraiser, assessor or recorder page that shows the sale price and date (many counties' parcel pages list a sales history with prices), a deed or transfer-tax record, or a public-records site that reproduces them. Mark such a comp "public_record" and cite that page.`,
-    `2. When you find a candidate sale on a brokerage site or in a news story, look up the property's county record to confirm the recorded price and date before you use it. If the record confirms it, cite the record and mark the comp "public_record". If the record shows a different price or date, use the record's.`,
-    `3. An asking price is not a sale. Include an active or expired listing only when fewer than 3 recorded or reported closed sales of comparable buildings can be found, and never a brokerage's "recent transactions" list without the deal's own price.`,
-    `4. Some states do not put sale prices in public records (Texas, Idaho, Utah, New Mexico, Wyoming, Montana, North Dakota, Kansas, Mississippi, Alaska, and Louisiana and Missouri in many counties). For a target there, use the best reported closed sales you can find and say in "summary" that recorded prices are not public in that state.`,
-  ].join("\n"),
+  // `records` (2026-12-03: price comps from county records first) was run
+  // once against a same-hour control and deleted: it found fewer public-record
+  // comps than the control, not more (corpus.md has the numbers).
 };
 
 function promptExperimentBlock(extra) {

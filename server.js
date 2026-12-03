@@ -22862,18 +22862,17 @@ async function attachCitedCounts(rows) {
 // page's #trunc line says so out loud once a book reaches it.
 const VAULT_READ_MAX = 1000;
 
-async function vaultReadPayload(req, params) {
-  const user = await getSessionUser(req);
-  if (!user) return { status: 401, body: { error: "Not signed in." } };
-  const q = params || new URLSearchParams();
-  const limit = Math.min(Math.max(parseInt(q.get("limit"), 10) || 200, 1), VAULT_READ_MAX);
-  const offset = Math.max(parseInt(q.get("offset"), 10) || 0, 0);
-  const market = (q.get("market") || "").trim().slice(0, 80);
-  const type = (q.get("type") || "").trim().slice(0, 40);
-
+// The one read of a member's own vault comps, as a PostgREST path (pulled out
+// of vaultReadPayload on 2026-12-03 for the Claude connector's comp list).
+// limit and offset are clamped again here, which changes nothing for
+// vaultReadPayload's already-clamped values and means no second caller can put
+// anything but a whole number into the address.
+function ownCompsQuery(userId, { market = "", type = "", limit = 200, offset = 0 } = {}) {
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 200, 1), VAULT_READ_MAX);
+  const off = Math.max(parseInt(offset, 10) || 0, 0);
   // Scoped by user_id FIRST and always. One broker must not see another
   // broker's vault any more than the public may.
-  let query = `broker_comps?user_id=eq.${encodeURIComponent(user.id)}`;
+  let query = `broker_comps?user_id=eq.${encodeURIComponent(userId)}`;
   if (market) query += `&market=eq.${encodeURIComponent(market)}`;
   if (type && VAULT.PROPERTY_TYPES.includes(type)) {
     query += `&property_type=eq.${encodeURIComponent(type)}`;
@@ -22883,7 +22882,20 @@ async function vaultReadPayload(req, params) {
   // of the window, and on a book past `limit` the block would push the oldest
   // DATED comps off the dashboard entirely. `id.asc` makes the order unique,
   // so the offset pages stably inside a date tie (the export's own rule).
-  query += `&order=deal_date.desc.nullslast,id.asc&limit=${limit}&offset=${offset}`;
+  query += `&order=deal_date.desc.nullslast,id.asc&limit=${lim}&offset=${off}`;
+  return query;
+}
+
+async function vaultReadPayload(req, params) {
+  const user = await getSessionUser(req);
+  if (!user) return { status: 401, body: { error: "Not signed in." } };
+  const q = params || new URLSearchParams();
+  const limit = Math.min(Math.max(parseInt(q.get("limit"), 10) || 200, 1), VAULT_READ_MAX);
+  const offset = Math.max(parseInt(q.get("offset"), 10) || 0, 0);
+  const market = (q.get("market") || "").trim().slice(0, 80);
+  const type = (q.get("type") || "").trim().slice(0, 40);
+
+  const query = ownCompsQuery(user.id, { market, type, limit, offset });
 
   const [entR, compsR, uploadsR, profileR, firmR, sharedR, brandR] = await Promise.allSettled([
     entitlementsFor(req),
@@ -23219,31 +23231,39 @@ async function refreshSharedComp(user, compId) {
 //   - The lookback filter is honesty as much as relevance: a report says it
 //     covers N months, so an older comp would quietly widen the window the
 //     valuation is drawn from.
-//   - [] on any failure.
+//   - [] on any failure (orgCompsForReport, below).
+//
+// orgCompRowsFor is the read, and it THROWS (split on 2026-12-03): [] on error
+// is right for a blend and wrong for a list a member reads, where "your firm
+// has none" and "we could not look" must not be the same answer. The guards
+// that answer [] without a read (no database, no vault, no firm) stay here.
+async function orgCompRowsFor(user, ent, { market, type, months }) {
+  if (!DB_CONFIGURED) return [];
+  if (!ent || !ent.canUseVault) return [];
+  if (!market || !type || !user) return [];
+  const memberships = await orgMembershipsFor(user);
+  const orgIds = ORG.activeOrgIds(memberships, user.email);
+  if (!orgIds.length) return [];
+
+  const cutoff = new Date(Date.now() - Math.max(1, Number(months) || 12) * 31 * 24 * 3600 * 1000)
+    .toISOString().slice(0, 10);
+  const rows = await sbRequest("GET",
+    `org_comps?org_id=in.(${pgInList(orgIds)})` +
+    `&market=eq.${encodeURIComponent(market)}` +
+    `&property_type=eq.${encodeURIComponent(type)}` +
+    `&deal_date=gte.${cutoff}` +
+    `&shared_by_user_id=neq.${encodeURIComponent(user.id)}` +
+    `&order=deal_date.desc&limit=50`);
+  if (!Array.isArray(rows) || !rows.length) return [];
+
+  const firms = await orgsByIds(rows.map((r) => r.org_id));
+  return rows.map((r) => ({
+    ...r, firm: (firms.get(String(r.org_id)) || {}).name || "",
+  }));
+}
 async function orgCompsForReport(ent, user, { market, type, months }) {
   try {
-    if (!DB_CONFIGURED) return [];
-    if (!ent || !ent.canUseVault) return [];
-    if (!market || !type || !user) return [];
-    const memberships = await orgMembershipsFor(user);
-    const orgIds = ORG.activeOrgIds(memberships, user.email);
-    if (!orgIds.length) return [];
-
-    const cutoff = new Date(Date.now() - Math.max(1, Number(months) || 12) * 31 * 24 * 3600 * 1000)
-      .toISOString().slice(0, 10);
-    const rows = await sbRequest("GET",
-      `org_comps?org_id=in.(${pgInList(orgIds)})` +
-      `&market=eq.${encodeURIComponent(market)}` +
-      `&property_type=eq.${encodeURIComponent(type)}` +
-      `&deal_date=gte.${cutoff}` +
-      `&shared_by_user_id=neq.${encodeURIComponent(user.id)}` +
-      `&order=deal_date.desc&limit=50`);
-    if (!Array.isArray(rows) || !rows.length) return [];
-
-    const firms = await orgsByIds(rows.map((r) => r.org_id));
-    return rows.map((r) => ({
-      ...r, firm: (firms.get(String(r.org_id)) || {}).name || "",
-    }));
+    return await orgCompRowsFor(user, ent, { market, type, months });
   } catch (err) {
     // Loud about the failure, quiet about the rows: the message may name a
     // column, never a comp.

@@ -56,6 +56,7 @@ test("a new account is on a month-long Pro trial by default", async (t) => {
   assert.equal(pro.status, "trial", "never a Stripe status: there is no customer to manage");
   assert.equal(pro.canUseVault, true, "everything in Pro, the vault included");
   assert.equal(pro.canBulkValue, true, "bulk valuation included");
+  assert.equal(pro.canUseConnector, true, "the Claude connector included");
 
   // 30 days from signup, give or take the request itself.
   const ends = Date.parse(pro.trialEndsAt);
@@ -70,6 +71,7 @@ test("PRO_TRIAL_DAYS=0 is the off switch", async (t) => {
   assert.equal(pro.isPro, false);
   assert.equal(pro.trial, false);
   assert.equal(pro.trialEndsAt, null);
+  assert.equal(pro.canUseConnector, false, "a free account has no Claude connector");
 });
 
 test("a launch date in the future means no trial yet", async (t) => {
@@ -123,8 +125,12 @@ test("an unreadable PRO_TRIAL_START refuses to boot", async () => {
 test("a trial is not exempt from the site-wide daily search cap", () => {
   // Accounts cost nothing to create. If a trial were exempt like a paying
   // subscriber, a scraper could sign up for a trial per burst and walk past
-  // the one backstop DAILY_SEARCH_CAP exists to be.
-  assert.match(SERVER_JS, /countsDailyCap: \(!ent\.pro \|\| ent\.trial === true\) && !internal/);
+  // the one backstop DAILY_SEARCH_CAP exists to be. Since 2026-12-03 the rule
+  // is one function, which the comp report core (the route's and the Claude
+  // connector's) hands to the search.
+  assert.match(SERVER_JS,
+    /function countsDailyCapFor\(ent, internal\) \{\s*return \(!ent\.pro \|\| ent\.trial === true\) && !internal;\s*\}/);
+  assert.match(SERVER_JS, /countsDailyCap: countsDailyCapFor\(ent, internal\)/);
 });
 
 test("a trial yields to a firm seat", () => {

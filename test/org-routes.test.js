@@ -162,14 +162,20 @@ test("firm routes on a bare server (no database)", async (t) => {
   });
 
   await t.test("the firm comp read is gated on canUseVault and excludes the caller's own", () => {
+    // Since 2026-12-03 the read is orgCompRowsFor (it throws) and the blend's
+    // orgCompsForReport wraps it, so the rules are checked where each lives.
+    const r = SERVER.indexOf("async function orgCompRowsFor(");
+    assert.ok(r > 0);
+    const read = SERVER.slice(r, SERVER.indexOf("\n}\n", r));
+    assert.match(read, /ent\.canUseVault/,
+      "blending private comps is the vault capability, not a membership perk");
+    assert.match(read, /shared_by_user_id=neq\./,
+      "the caller's own shared comps already arrive through vaultCompsForReport");
     const i = SERVER.indexOf("async function orgCompsForReport");
     assert.ok(i > 0);
-    const fn = SERVER.slice(i, i + 2200);
-    assert.match(fn, /ent\.canUseVault/,
-      "blending private comps is the vault capability, not a membership perk");
-    assert.match(fn, /shared_by_user_id=neq\./,
-      "the caller's own shared comps already arrive through vaultCompsForReport");
-    assert.match(fn, /return \[\];/, "and it must fail closed to nothing");
+    const fn = SERVER.slice(i, SERVER.indexOf("\n}\n", i));
+    assert.match(fn, /await orgCompRowsFor\(user, ent,/, "the blend reads through the one read");
+    assert.match(fn, /catch \(err\) \{[\s\S]*return \[\];/, "and it must fail closed to nothing");
   });
 
   await t.test("a firm session writes the firm's table, never the buyer's own", () => {

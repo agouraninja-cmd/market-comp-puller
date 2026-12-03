@@ -186,7 +186,7 @@ test("messaging tables are read by messaging code and by nothing else", () => {
   // snapshot swallow their own errors, so a leak into any of them would be
   // silent. Counted over the whole file: every mention of a msg_ table must be
   // inside the messaging section.
-  for (const fn of ["harvestComps", "corpusRowsForMarket", "vaultCompsForReport", "orgCompsForReport"]) {
+  for (const fn of ["harvestComps", "corpusRowsForMarket", "vaultCompsForReport", "orgCompsForReport", "orgCompRowsFor"]) {
     const at = SERVER_JS.indexOf(`function ${fn}(`);
     if (at === -1) continue;
     const body = SERVER_JS.slice(at, SERVER_JS.indexOf("\n}\n", at));

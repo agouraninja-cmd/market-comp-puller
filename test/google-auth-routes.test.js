@@ -210,3 +210,131 @@ test("configured deployment", async (t) => {
     assert.equal(r.status, 401);
   });
 });
+
+// The Claude connector's sign-in page offers "Continue with Google" with
+// `next=/oauth/authorize?...`, and the visitor must come back to that consent
+// page afterwards (2026-12-03). The path rides an httpOnly cookie across the
+// trip to Google, and is re-checked on the way back because a cookie is the
+// browser's: only our own /oauth/authorize is ever a destination, so this
+// can never become an open redirect. With MCP off nothing about the Google
+// door changes, which the first subtest below pins.
+const RESUME = "/oauth/authorize?response_type=code&client_id=cnmcp_client_abc&state=s%20t";
+
+test("the Google door, with the Claude connector switched off, ignores next", async (t) => {
+  const stub = await tokenStub();
+  t.after(() => stub.close());
+  const srv = await shared.boot({
+    GOOGLE_OAUTH_CLIENT_ID: CLIENT,
+    GOOGLE_OAUTH_CLIENT_SECRET: SECRET,
+    GOOGLE_OAUTH_TOKEN_URL: stub.url,
+  });
+  t.after(() => srv.stop());
+
+  const r = await fetch(srv.base + "/auth/google?next=" + encodeURIComponent(RESUME), { redirect: "manual" });
+  assert.equal(r.status, 302);
+  assert.equal(cookieOf(r, "cn_oauth_resume"), undefined, "MCP off: no resume cookie");
+  const state = new URL(r.headers.get("location")).searchParams.get("state");
+  stub.queue(tokenWith(goodClaims(`off-${Date.now()}@example.com`)));
+  const cb = await fetch(`${srv.base}/auth/google/callback?code=c-off&state=${state}`, {
+    redirect: "manual",
+    headers: { cookie: `${cookieOf(r, "cn_gstate").split(";")[0]}; cn_oauth_resume=${encodeURIComponent(RESUME)}` },
+  });
+  assert.equal(cb.status, 302);
+  assert.equal(new URL(cb.headers.get("location"), srv.base).pathname, "/",
+    "MCP off: a resume cookie is not honoured even when present");
+});
+
+test("the Google door, with the Claude connector on, returns to the consent page", async (t) => {
+  const stub = await tokenStub();
+  t.after(() => stub.close());
+  const srv = await shared.boot({
+    GOOGLE_OAUTH_CLIENT_ID: CLIENT,
+    GOOGLE_OAUTH_CLIENT_SECRET: SECRET,
+    GOOGLE_OAUTH_TOKEN_URL: stub.url,
+    MCP: "on",
+  });
+  t.after(() => srv.stop());
+
+  async function start(next, cookie) {
+    const r = await fetch(srv.base + "/auth/google" + (next === null ? "" : "?next=" + encodeURIComponent(next)), {
+      redirect: "manual", headers: cookie ? { cookie } : {},
+    });
+    assert.equal(r.status, 302);
+    return {
+      r,
+      state: new URL(r.headers.get("location")).searchParams.get("state"),
+      gstate: cookieOf(r, "cn_gstate").split(";")[0],
+      resume: cookieOf(r, "cn_oauth_resume"),
+    };
+  }
+
+  await t.test("next=/oauth/authorize?... is kept in a short-lived httpOnly cookie", async () => {
+    const { resume } = await start(RESUME);
+    assert.ok(resume, "the resume cookie is set");
+    assert.equal(decodeURIComponent(cookieVal(resume)), RESUME);
+    assert.match(resume, /HttpOnly/);
+    assert.match(resume, /SameSite=Lax/);
+    assert.match(resume, /Max-Age=600/);
+  });
+
+  await t.test("anything but our own /oauth/authorize sets no resume", async () => {
+    for (const next of [
+      "//evil.example/oauth/authorize?x=1",
+      "https://evil.example/oauth/authorize?x=1",
+      "/desk",
+      "/oauth/authorize",
+      "/oauth/authorize?x=1#frag",
+      "/oauth/authorize?x=1\r\nset-cookie: a=b",
+      "/oauth/authorize?x=1\\evil",
+      "/oauth/authorize?" + "a".repeat(2100),
+    ]) {
+      const { resume } = await start(next);
+      assert.equal(resume, undefined, JSON.stringify(next.slice(0, 60)));
+    }
+  });
+
+  const email = `resume-${Date.now()}-${Math.floor(Math.random() * 1e6)}@example.com`;
+
+  await t.test("a successful sign-in lands back on the consent page and clears the cookie", async () => {
+    const { state, gstate, resume } = await start(RESUME);
+    stub.queue(tokenWith(goodClaims(email)));
+    const cb = await fetch(`${srv.base}/auth/google/callback?code=c1&state=${state}`, {
+      redirect: "manual", headers: { cookie: `${gstate}; ${resume.split(";")[0]}` },
+    });
+    assert.equal(cb.status, 302);
+    assert.equal(cb.headers.get("location"), RESUME, "back to the consent page, path only");
+    assert.ok(cookieOf(cb, "cn_session"), "signed in");
+    const cleared = cookieOf(cb, "cn_oauth_resume");
+    assert.ok(cleared && cleared.includes("Max-Age=0"), "the resume cookie is one-shot");
+  });
+
+  await t.test("a forged resume cookie is re-checked on the way back and lands on /", async () => {
+    const { state, gstate } = await start(null);
+    stub.queue(tokenWith(goodClaims(email)));
+    const cb = await fetch(`${srv.base}/auth/google/callback?code=c2&state=${state}`, {
+      redirect: "manual",
+      headers: { cookie: `${gstate}; cn_oauth_resume=${encodeURIComponent("//evil.example/oauth/authorize?x")}` },
+    });
+    assert.equal(cb.status, 302);
+    assert.equal(cb.headers.get("location"), "/");
+    const cleared = cookieOf(cb, "cn_oauth_resume");
+    assert.ok(cleared && cleared.includes("Max-Age=0"), "the bad cookie is cleared too");
+  });
+
+  await t.test("a failed sign-in clears the resume cookie and goes to the ordinary error", async () => {
+    const { gstate, resume } = await start(RESUME);
+    const cb = await fetch(`${srv.base}/auth/google/callback?code=c3&state=wrong-nonce`, {
+      redirect: "manual", headers: { cookie: `${gstate}; ${resume.split(";")[0]}` },
+    });
+    assert.equal(cb.status, 302);
+    assert.equal(new URL(cb.headers.get("location"), srv.base).search, "?auth=signin&gerr=1");
+    assert.equal(cookieOf(cb, "cn_session"), undefined);
+    const cleared = cookieOf(cb, "cn_oauth_resume");
+    assert.ok(cleared && cleared.includes("Max-Age=0"));
+  });
+
+  await t.test("a plain Google sign-in clears a resume left over from an abandoned connector flow", async () => {
+    const { resume } = await start(null, `cn_oauth_resume=${encodeURIComponent(RESUME)}`);
+    assert.ok(resume && resume.includes("Max-Age=0"), "the stale resume is cleared, so it lands on / as always");
+  });
+});

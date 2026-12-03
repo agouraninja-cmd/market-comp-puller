@@ -460,7 +460,9 @@ function valueFromReport(report, opts) {
   const sizeSource = typed > 0 ? null : (sizeSqft > 0 ? (rep.subject_size_source || "estimate") : null);
   const asOf = Number.isFinite(Number(o.asOf)) ? Number(o.asOf) : Date.now();
 
-  const val = VALUATION.valueFromComps(comps, {
+  // One set of options for the value and its confidence grade below, so the
+  // grade weighs each comp exactly as the value did.
+  const compOpts = {
     subjectSF: sizeSqft,
     asOf,
     trendPct: rep.annual_price_trend_pct,
@@ -469,7 +471,8 @@ function valueFromReport(report, opts) {
     radiusMiles: VALUATION.parseRadiusMiles(o.note),
     subjectPsf: subjectPsfOf(rep, sizeSqft, o.askingPrice),
     subjectConstruction: rep.subject_construction || "",
-  });
+  };
+  const val = VALUATION.valueFromComps(comps, compOpts);
 
   // The comps' own answer in dollars, which they have only with a size.
   const base = val && sizeSqft > 0 ? { low: val.low, mid: val.mid, high: val.high } : null;
@@ -542,6 +545,14 @@ function valueFromReport(report, opts) {
     // the trimmed middle 70% (see robustPpsfRange). That is a materially
     // weaker number and the page says so, so it has to ride out of here.
     trimmed: Boolean(val && val.trimmed === true),
+    // How much the comps' figure can be leaned on (2026-12-03;
+    // VALUATION.confidenceGrade has the rule), or null. Null whenever the
+    // building's own sale is weighed in, at any weight: that figure starts
+    // from the sale, and a grade of the comps would read as a grade of it
+    // (rule 17; the page's hero draws none then either). Null too for a rent
+    // or a cap-rate answer, and outside Industrial, Office and Retail.
+    confidence: leans && !led.anchored && typeof VALUATION.confidenceGrade === "function"
+      ? VALUATION.confidenceGrade(saleComps, compOpts) : null,
   };
 }
 

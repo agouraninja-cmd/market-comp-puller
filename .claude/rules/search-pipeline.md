@@ -390,7 +390,32 @@ its words into `buildPrompt` and deleting it from the map. Tests:
   call, plus every side effect that must see the UNGATED report) and
   `finishReportForViewer()` (the old `gate()` closure). Nothing about
   either changed in the move, and the ordering rules inside them are
-  pinned by source-scanning tests that name them. Body takes optional `maxComps` (allowed 4/6/8/10/12,
+  pinned by source-scanning tests that name them.
+  **`runCompReport` is the shared core of `/api/comps` and the Claude
+  connector (2026-12-03; mcp.md).** Three functions after `runCompSearch`,
+  pulled out of the route with no behaviour change: `countsDailyCapFor(ent,
+  internal)` (the daily-cap exemption: Pro and internal skip it, a trial
+  does not), `normalizeReportInput(raw, ent, internal)` (the body's clamps,
+  verbatim; the report key is still taken from the RAW address and type,
+  because the free tally is stored under it), and `runCompReport({ user,
+  ent, internal, input, ... })`: the viewer's vault and firm rows, the free
+  allowance (thrown as `code: "report_limit"`), the corpus rows,
+  `runCompSearch` (`daily_cap` propagates), `finishReportForViewer`, then
+  the allowance spent; it answers `{ served, searched, reportKey }`. The
+  route keeps everything about the REQUEST: the password gate, the IP
+  limit, the parse, `entitlementsFor` and `internal`, the 400s, the guest
+  gate (now asked BEFORE the core, observably the same: an anonymous
+  caller's two private reads are `[]`), `guardComp`, the stream, and the
+  mapping of `report_limit` to 403 and `daily_cap` to 429. The connector
+  calls the core with the bearer's user, `internal: false`, the page's
+  defaults and an `onBilledStart` that enforces `MCP_DAILY_SEARCHES`, and
+  values `served`, never `searched.report` (rule 2). A rule about the
+  REPORT belongs in the core, or Claude skips it; a rule about the browser
+  request stays in the route. `test/routes.test.js`,
+  `test/report-limit-run.test.js` and `test/pro-trial-run.test.js` follow
+  the moved rules (the daily-cap pin, serialize-before-consume, the guest
+  gate ahead of the allowance).
+  Body takes optional `maxComps` (allowed 4/6/8/10/12,
   default 12 — the Explorer/seed pipeline stays pinned at 8) and optional
   `subjectSizeSqft`; when absent the prompt also asks the model to look up
   the building's size (returned as `subject_size_sqft` +

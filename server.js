@@ -272,6 +272,17 @@ const GAUTH = require("./google-auth");
 // column, the mail and the two /api/account/confirm routes, and every read
 // that RECOGNIZES somebody by their email asks through provenEmail().
 const EMAILVERIFY = require("./email-verify");
+// The Claude connector's authorization server (2026-12-03; migration 068):
+// what a registration, an authorization request, a code and a token must
+// prove, and the pages a member decides on. Both pure; server.js owns the
+// tables and the routes (handleMcpRoutes).
+const MCPOAUTH = require("./mcp-oauth");
+const MCPPAGE = require("./mcp-consent-page");
+// ...and /mcp itself: the protocol, the tools and the shapes their answers
+// leave in, pure (mcp.js's header has its rules). The Collateral Check's
+// arithmetic and words, shared with the report and the lender page.
+const MCP = require("./mcp");
+const COLLATERAL = require("./collateral-check");
 const MARKETHERO = require("./market-hero");
 // Which single momentum claim a city's carved map area may make when one
 // city shape holds several markets — see market-area.js's header.
@@ -1755,6 +1766,55 @@ const ACCOUNT_WALL = String(process.env.ACCOUNT_WALL ?? "on").trim().toLowerCase
 // its link is written to the log, as a reset link is. Switching the check off
 // whenever mail is off would reopen the hole on any deploy where mail broke.
 const EMAIL_VERIFICATION = !/^(0|off|false|no)$/i.test(String(process.env.EMAIL_VERIFICATION || "").trim());
+// The Claude connector (2026-12-03): MCP=on serves /mcp, /oauth/* and the two
+// /.well-known/oauth-* documents; off (the default) leaves every one of them
+// to today's 404, which is the rollback. An unknown value exits at boot (the
+// WARM_TABS rule: a switch that seems to work and changes nothing is the worst
+// outcome). It needs migration 068 and a database: without either the routes
+// answer 503 `not_ready`, never a file (CLAUDE.md rule 4).
+const MCP_SETTING = String(process.env.MCP || "off").trim().toLowerCase();
+if (!["on", "off"].includes(MCP_SETTING)) {
+  console.error(`⛔ MCP="${MCP_SETTING}" is not one of: on, off`);
+  process.exit(1);
+}
+const MCP_ON = MCP_SETTING === "on";
+// The one protected resource, which a code and a token are bound to (RFC 8707).
+const MCP_RESOURCE = SITE_URL + "/mcp";
+// The consent form's csrf key: email-verify's choice and for its reason
+// (EMAIL_CONFIRM_SECRET): the service key wherever a database exists, which
+// is the only place the connector runs; the MAC is domain-separated
+// ("mcp-consent:"), so no other use of the key can mint one.
+const MCP_CONSENT_SECRET = SUPABASE_SERVICE_KEY || crypto.randomBytes(32).toString("hex");
+// The connector's three dials (2026-12-03), each validated here and exiting
+// on a value it cannot read (MCP's rule above).
+//   MCP_COLLATERAL (on): the collateral_check tool. It reads a loan a member
+//     typed into Claude, which is a private finance (rule 6), so it can be
+//     switched off without a deploy if that is ever in doubt. Off hides it
+//     from tools/list and refuses a call to it.
+//   MCP_REPORT_WAIT_SECONDS (100): how long one tools/call waits on a search
+//     before answering "running" (the next call joins it). Under the client's
+//     own tool timeout, which is the number to measure at launch.
+//   MCP_DAILY_SEARCHES (40): billed reports one member may start through
+//     Claude per UTC day, beside DAILY_SEARCH_CAP (which Pro skips): an agent
+//     in a loop is the one caller that can spend without a person watching.
+function mcpIntSetting(name, fallback, min, max) {
+  const raw = String(process.env[name] ?? "").trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < min || n > max) {
+    console.error(`⛔ ${name}="${raw}" is not a whole number from ${min} to ${max}`);
+    process.exit(1);
+  }
+  return n;
+}
+const MCP_COLLATERAL_SETTING = String(process.env.MCP_COLLATERAL || "on").trim().toLowerCase();
+if (!["on", "off"].includes(MCP_COLLATERAL_SETTING)) {
+  console.error(`⛔ MCP_COLLATERAL="${MCP_COLLATERAL_SETTING}" is not one of: on, off`);
+  process.exit(1);
+}
+const MCP_COLLATERAL = MCP_COLLATERAL_SETTING === "on";
+const MCP_REPORT_WAIT_SECONDS = mcpIntSetting("MCP_REPORT_WAIT_SECONDS", 100, 1, 600);
+const MCP_DAILY_SEARCHES = mcpIntSetting("MCP_DAILY_SEARCHES", 40, 1, 100000);
 // GUEST_SEARCH_LIMIT: unset/1 = one free search per visitor; any integer N =
 // N free; 0 = sign-in required before any search; "off" = gate disabled
 // entirely, the app behaves exactly as it did before the gate existed. "off"
@@ -1951,6 +2011,17 @@ const GSTATE_COOKIE = "cn_gstate";
 function gstateCookie(req, value, maxAgeSec) {
   const secure = /^(localhost(:\d+)?$|127\.)/.test(String(req.headers.host || "")) ? "" : "; Secure";
   return `${GSTATE_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}${secure}`;
+}
+// Where "Continue with Google" comes back to when it started on the Claude
+// connector's sign-in page (2026-12-03). The callback otherwise always lands
+// on "/", and EMAILVERIFY.safeNext allows only a shared report. Shaped like
+// the state nonce: httpOnly, Lax (it must ride the top-level GET back from
+// Google), ten minutes, cleared on every callback exit. Its value is a path
+// MCPOAUTH.safeResumePath accepted, checked again when it is read.
+const OAUTH_RESUME_COOKIE = "cn_oauth_resume";
+function oauthResumeCookie(req, value, maxAgeSec) {
+  const secure = /^(localhost(:\d+)?$|127\.)/.test(String(req.headers.host || "")) ? "" : "; Secure";
+  return `${OAUTH_RESUME_COOKIE}=${value ? encodeURIComponent(value) : ""}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}${secure}`;
 }
 
 // The redirect URI Google sends the visitor back to. It must match a URI
@@ -2247,6 +2318,11 @@ async function deleteSessionByToken(token) {
 }
 async function deleteSessionsForUser(userId) {
   for (const [k, v] of sessionCache) { if (v.user_id === userId) sessionCache.delete(k); }
+  // Every device signs in again, and so does Claude (2026-12-03): a password
+  // reset and the Google take-back both mean "whoever else held this account
+  // is out", and a connector somebody else consented to is one more door.
+  // Never throws, so it cannot fail the reset it rides on.
+  await revokeMcpGrantsForUser(userId);
   if (DB_CONFIGURED) return sbRequest("DELETE", `sessions?user_id=eq.${encodeURIComponent(userId)}`);
   const s = await accountStore();
   s.sessions = s.sessions.filter((x) => x.user_id !== userId);
@@ -2276,59 +2352,170 @@ async function getSessionUser(req) {
       const ctx = REQUEST_CONTEXT.getStore();
       if (ctx) ctx.userId = user.id;
     }
-    return user ? {
-      id: user.id,
-      email: user.email,
-      name: user.name || "",
-      // The comped-tester flag. Narrowing this object is deliberate (it is what
-      // stops a password hash reaching a caller), which means a new entitlement
-      // input has to be added HERE or it never reaches computeEntitlements at
-      // all — the feature would be silently inert with nothing failing.
-      // Boolean() so a missing column (deploy-then-migrate) reads as false.
-      pro_tester: Boolean(user.pro_tester),
-      // The per-account vault grant (migration 023). It was missing here for
-      // the first day of its life and the warning above is exactly why that
-      // mattered: the column was set, entitlements read `user.vault_beta`,
-      // and the answer was silently undefined, so a granted broker still saw
-      // no vault and nothing anywhere failed. Caught only by granting it to a
-      // real account and looking. test/routes.test.js now pins the pairing.
-      vault_beta: Boolean(user.vault_beta),
-      // The watchlist-digest opt-out (migration 025). Until the settings
-      // panel this was written only by the email unsubscribe link and read
-      // only by the digest run, which queries users directly — so it never
-      // needed to be here. The panel's toggle reads it off the session user,
-      // and the warning above applies: omit it and the toggle silently
-      // renders "on" for everybody, with nothing failing.
-      digest_optout: Boolean(user.digest_optout),
-      // Short content hash of the profile photo (migration 027). Empty means
-      // no photo. The bytes themselves live in user_avatars so this lookup
-      // never pulls them; presence here is what paints the account circle.
-      avatarRev: String(user.avatar_rev || ""),
-      // When the account was made — the Pro trial's clock (2026-09-25). The
-      // warning at the top of this object applies in full: without this line
-      // trialEndsAt() sees no created_at, fails closed, and every account
-      // reads as off-trial with nothing anywhere failing.
-      created_at: user.created_at || null,
-      // Has this account proven it owns its address (migration 062)? The
-      // warning at the top of this object applies in REVERSE here, which is
-      // the safe way round: every email-keyed read asks
-      // EMAILVERIFY.provenEmail(user), which needs a literal true, so drop
-      // this line and every account stops being recognized by its address
-      // (no shared reports, no firm) rather than every stranger starting to
-      // be. It reads the whole stored row on purpose: verifiedOf tells a
-      // database without the column from an account that has not confirmed
-      // by whether the KEY is there, so findUserById must keep returning
-      // every column (a narrowed select would switch the check off for
-      // everybody, and test/email-verify-run.test.js is what would say so).
-      email_verified: EMAILVERIFY.verifiedOf(user, EMAIL_VERIFICATION),
-    } : null;
+    return narrowSessionUser(user);
   } catch (e) { console.error("User lookup failed:", e.message); return null; }
+}
+// The narrowed user every caller sees (split out of getSessionUser on
+// 2026-12-03 so the connector's token sign-in narrows a row exactly as a
+// session does: one object literal, so a flag cannot reach one door and not
+// the other).
+function narrowSessionUser(user) {
+  return user ? {
+    id: user.id,
+    email: user.email,
+    name: user.name || "",
+    // The comped-tester flag. Narrowing this object is deliberate (it is what
+    // stops a password hash reaching a caller), which means a new entitlement
+    // input has to be added HERE or it never reaches computeEntitlements at
+    // all — the feature would be silently inert with nothing failing.
+    // Boolean() so a missing column (deploy-then-migrate) reads as false.
+    pro_tester: Boolean(user.pro_tester),
+    // The per-account vault grant (migration 023). It was missing here for
+    // the first day of its life and the warning above is exactly why that
+    // mattered: the column was set, entitlements read `user.vault_beta`,
+    // and the answer was silently undefined, so a granted broker still saw
+    // no vault and nothing anywhere failed. Caught only by granting it to a
+    // real account and looking. test/routes.test.js now pins the pairing.
+    vault_beta: Boolean(user.vault_beta),
+    // The watchlist-digest opt-out (migration 025). Until the settings
+    // panel this was written only by the email unsubscribe link and read
+    // only by the digest run, which queries users directly — so it never
+    // needed to be here. The panel's toggle reads it off the session user,
+    // and the warning above applies: omit it and the toggle silently
+    // renders "on" for everybody, with nothing failing.
+    digest_optout: Boolean(user.digest_optout),
+    // Short content hash of the profile photo (migration 027). Empty means
+    // no photo. The bytes themselves live in user_avatars so this lookup
+    // never pulls them; presence here is what paints the account circle.
+    avatarRev: String(user.avatar_rev || ""),
+    // When the account was made — the Pro trial's clock (2026-09-25). The
+    // warning at the top of this object applies in full: without this line
+    // trialEndsAt() sees no created_at, fails closed, and every account
+    // reads as off-trial with nothing anywhere failing.
+    created_at: user.created_at || null,
+    // Has this account proven it owns its address (migration 062)? The
+    // warning at the top of this object applies in REVERSE here, which is
+    // the safe way round: every email-keyed read asks
+    // EMAILVERIFY.provenEmail(user), which needs a literal true, so drop
+    // this line and every account stops being recognized by its address
+    // (no shared reports, no firm) rather than every stranger starting to
+    // be. It reads the whole stored row on purpose: verifiedOf tells a
+    // database without the column from an account that has not confirmed
+    // by whether the KEY is there, so findUserById must keep returning
+    // every column (a narrowed select would switch the check off for
+    // everybody, and test/email-verify-run.test.js is what would say so).
+    email_verified: EMAILVERIFY.verifiedOf(user, EMAIL_VERIFICATION),
+  } : null;
 }
 // Route guard: replies 401 itself; callers bail on null.
 async function requireUser(req, res) {
   const user = await getSessionUser(req);
   if (!user) { sendJson(res, 401, { error: "Not signed in." }); return null; }
   return user;
+}
+
+// ---------------------------------------------------------------------------
+// The Claude connector's tokens (2026-12-03; migration 068, rules in
+// mcp-oauth.js). Claude calls /mcp with `Authorization: Bearer <token>` and
+// that is the only credential /mcp reads: never cn_session (any web page
+// could otherwise post tool calls riding a member's cookie), never
+// x-admin-key or the admin cookie (CLAUDE.md rule 1). A token is stored only
+// as its sha256 hash, like a session.
+// ---------------------------------------------------------------------------
+// access_hash -> { at, token, grant }. sessionCache's shape and its trade:
+// another instance may honour a revoked token for up to a minute, the same
+// class of lag a signed-out session already has. Revocation here clears it.
+const mcpTokenCache = new Map();
+const MCP_TOKEN_CACHE_MS = 60 * 1000;
+function dropMcpTokenCache(match) {
+  for (const [k, v] of mcpTokenCache) { if (match(v)) mcpTokenCache.delete(k); }
+}
+// An unrun migration 068, as PostgREST words it. Told apart from an outage
+// so the routes can say `not_ready` (the fix is the migration, not a retry).
+function mcpTablesMissing(err) {
+  return /PGRST205|Could not find the table|42P01|relation .* does not exist/i.test(String(err && err.message));
+}
+
+// Who is calling /mcp? { user, grant } or null. user is narrowed exactly as a
+// session's is (narrowSessionUser), so email_verified rides along and a firm
+// seat, found by address, is recognized only once it is proven (rule 16).
+// THROWS on a database error, so /mcp answers an error (handleMcpRoutes' fail:
+// 503 for an unrun 068, 500 otherwise) rather than a 401 that would send
+// Claude through the whole sign-in again.
+async function userForBearer(req) {
+  const tok = MCPOAUTH.bearerFrom(req.headers);
+  // A string we never minted is refused without a read.
+  if (!DB_CONFIGURED || !MCPOAUTH.looksLike("access", tok)) return null;
+  const h = sha256Hex(tok);
+  const now = Date.now();
+  let hit = mcpTokenCache.get(h);
+  if (hit && now - hit.at > MCP_TOKEN_CACHE_MS) { mcpTokenCache.delete(h); hit = null; }
+  if (!hit) {
+    const rows = await sbRequest("GET", `mcp_tokens?access_hash=eq.${h}&limit=1`);
+    const token = rows && rows[0];
+    if (!token) return null;
+    const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(token.grant_id)}&limit=1`);
+    const grant = grants && grants[0];
+    if (!grant) return null;
+    hit = { at: now, token, grant };
+    if (mcpTokenCache.size > 5000) mcpTokenCache.clear(); // crude cap; repopulates on demand
+    mcpTokenCache.set(h, hit);
+  }
+  const { token, grant } = hit;
+  const live = (iso) => Date.parse(iso) > now;
+  if (token.revoked_at || grant.revoked_at || !live(token.access_expires_at) || !live(grant.expires_at)
+      || token.user_id !== grant.user_id || token.resource !== MCP_RESOURCE) {
+    return null;
+  }
+  // findUserById keeps returning the whole row (rule 16: verifiedOf reads
+  // whether the column's key is there at all).
+  const row = await findUserById(grant.user_id);
+  if (!row) return null;
+  // getSessionUser's analytics stamp, for the same reason: every event this
+  // request logs belongs to the member whose token it is.
+  const ctx = REQUEST_CONTEXT.getStore();
+  if (ctx) ctx.userId = row.id;
+  return {
+    user: narrowSessionUser(row),
+    grant: {
+      id: grant.id,
+      client_id: grant.client_id,
+      scope: grant.scope,
+      // The consent page's box: may the member's own comps leave for Anthropic?
+      privateComps: MCPOAUTH.hasScope(grant.scope, "private_comps"),
+      expires_at: grant.expires_at,
+    },
+  };
+}
+
+// One consent withdrawn: the grant and every token hanging off it. Throws, so
+// the token endpoint's reuse detection never reports a revoke it did not make.
+async function revokeMcpGrant(grantId) {
+  dropMcpTokenCache((e) => e.grant.id === grantId);
+  const at = new Date().toISOString();
+  const id = encodeURIComponent(grantId);
+  await sbRequest("PATCH", `mcp_grants?id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+  await sbRequest("PATCH", `mcp_tokens?grant_id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+}
+
+// Every consent this account has given, withdrawn (deleteSessionsForUser: a
+// password reset and the Google take-back). DB only, and NEVER throws: it
+// rides on a reset that must not fail because of it. Runs whether or not MCP
+// is on, so a rollback and a later re-launch cannot revive a token issued
+// before the reset. A missing table (068 not run) is the normal state of a
+// deployment that never had the connector, so it is not logged.
+async function revokeMcpGrantsForUser(userId) {
+  if (!userId) return;
+  dropMcpTokenCache((e) => e.grant.user_id === userId);
+  if (!DB_CONFIGURED) return;
+  const at = new Date().toISOString();
+  const id = encodeURIComponent(userId);
+  try {
+    await sbRequest("PATCH", `mcp_grants?user_id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+    await sbRequest("PATCH", `mcp_tokens?user_id=eq.${id}&revoked_at=is.null`, { revoked_at: at }, { prefer: "return=minimal" });
+  } catch (err) {
+    if (!mcpTablesMissing(err)) console.error("Revoking connector tokens failed (the sessions are still retired):", err.message);
+  }
 }
 
 // Gate for the broker lead inbox routes: signed in (401), Pro (403),
@@ -12962,6 +13149,172 @@ async function runCompSearch({
 }
 
 // ---------------------------------------------------------------------------
+// The comp report core (2026-12-03), pulled out of POST /api/comps so the
+// Claude connector runs the very same report. The route keeps everything about
+// the REQUEST (password, IP limit, parse, the guest gate, the stream); these
+// keep everything about the REPORT, in the order the route always ran it: the
+// viewer's private rows, the free allowance, the search, the one serialization
+// funnel, then the allowance spent. Refusals are thrown with a `code`
+// ("report_limit" here, "daily_cap" from runCompSearch) for the caller to word.
+// ---------------------------------------------------------------------------
+
+// The cap is a scraper backstop, not a product limit: a paying subscriber must
+// never be told the site is out of searches for the day, and neither must an
+// internal caller. A Pro TRIAL is not exempt (2026-09-25): an account costs
+// nothing to create, so a rotating-address scraper could otherwise sign up for
+// a trial per burst and walk straight past the one backstop this cap exists to
+// be.
+function countsDailyCapFor(ent, internal) {
+  return (!ent.pro || ent.trial === true) && !internal;
+}
+
+// The body's knobs, validated/clamped so arbitrary client values can't reshape
+// the prompt. The caller has already refused a missing address or type.
+function normalizeReportInput(raw, ent, internal) {
+  const { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails } = raw;
+  // The ceiling is also the entitlement's: free tops out at 12 months, Pro
+  // gets the full 120. Clamped rather than rejected so an over-long ask still
+  // returns a report — and because the clamp feeds the cache key, a free
+  // 24-month ask and a free 12-month ask share one entry.
+  const monthsOk = ENT.clampLookback(months, internal ? null : ent);
+  // Default 12 (was 8): more comps = steadier percentiles in the value hero.
+  // The anti-padding prompt rule keeps thin markets honest — the model returns
+  // fewer rather than inventing. Explorer/seed searches stay pinned at 8 (see
+  // /api/explore-market + gen-market-seed.js, which must stay in lockstep with
+  // each other, not with this default).
+  const maxCompsOk = [4, 6, 8, 10, 12].includes(Number(maxComps)) ? Number(maxComps) : 12;
+  const txFocusOk = ["both", "sales", "leases"].includes(String(txFocus)) ? String(txFocus) : "both";
+  const sizeNum = Math.round(Number(subjectSizeSqft));
+  const sizeOk = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.min(20_000_000, sizeNum) : null;
+  const addressOk = String(address).trim();
+  const typeOk = String(type);
+  const noteOk = note ? String(note).trim() : "";
+  const detailsOk = sanitizeSubjectDetails(typeOk, subjectDetails);
+  return {
+    address: addressOk, type: typeOk, note: noteOk, months: monthsOk, maxComps: maxCompsOk,
+    txFocus: txFocusOk, subjectSizeSqft: sizeOk, subjectDetails: detailsOk,
+    // From the RAW address and type, as the route always took it: the free
+    // report tally is stored under this key, and an untrimmed space changes it.
+    reportKey: reportIdFor({ address, type }),
+  };
+}
+
+// One report for one viewer. `user` is the narrowed session user (null for an
+// anonymous or internal caller); `ent` is what getEntitlements decided for it;
+// `input` is normalizeReportInput's. Returns { served, searched, reportKey }:
+// `served` is the viewer's serialized report, `searched` runCompSearch's answer
+// (kind "cache" | "derived" | "fresh", plus the call's spend).
+async function runCompReport({
+  user = null, ent, internal = false, input, skipCache = false, experiment = null,
+  onBilledStart = null, onProgress = null,
+}) {
+  const {
+    address: addressOk, type: typeOk, note: noteOk, months: monthsOk, maxComps: maxCompsOk,
+    txFocus: txFocusOk, subjectSizeSqft: sizeOk, subjectDetails: detailsOk, reportKey,
+  } = input;
+  // Gating happens at SERIALIZATION, never at generation: the cache, the
+  // corpus harvest, and the market-snapshot publisher all keep seeing
+  // whole reports, so one cached search serves free and Pro visitors
+  // alike and the corpus never starves on free traffic.
+  // The broker's own vault comps for this market + type, read once,
+  // outside the gate closure because the closure is synchronous and this
+  // is a database call. [] for everyone who is not a broker with rows
+  // here, which is almost every request — and an empty list makes the
+  // blend below return the very same report object, so a non-broker's
+  // response is byte-identical to what it was before this feature.
+  const vaultRows = internal
+    ? []
+    : await vaultCompsForReport(user, ent, {
+        market: marketOf(addressOk), type: typeOk, months: monthsOk,
+      });
+  // A colleague's comps, opted in to the firm (migration 032). Read
+  // alongside the broker's own and blended in the same place, because
+  // they are the same KIND of row — private, full weight, never public —
+  // and splitting them across two seams would be two chances to blend
+  // one of them upstream of the cache.
+  const firmCompRows = internal
+    ? []
+    : await orgCompsForReport(ent, user, {
+        market: marketOf(addressOk), type: typeOk, months: monthsOk,
+      });
+  // Filled after the allowance check so a refused account does not pay for a
+  // type-wide corpus read (the route's guest gate runs before all of this).
+  // The closure below captures this binding; cache-hit and billed exits both
+  // run after it is assigned.
+  let corpusRadiusRows = [];
+  let searched;
+
+  // One serialization funnel, shared with the bulk worker (see
+  // finishReportForViewer). The arrow is evaluated per call, so both
+  // bindings above are read at EXIT time: corpusRadiusRows is filled
+  // below, and `searched` carries the call's real spend, which only exists
+  // once the search has run.
+  const gate = (rep) => finishReportForViewer(rep, {
+    ent, internal, addressOk, typeOk, noteOk, monthsOk, sizeOk, txFocusOk, detailsOk,
+    corpusRadiusRows, vaultRows, firmCompRows,
+    callStats: searched ? searched.callStats : null,
+  });
+
+  // The free report allowance (2026-09-25): three reports a month on the
+  // free plan. Checked here, behind the route's guest gate and for its
+  // reasons — before anything is billed, and a real status so the client can
+  // open the pricing window rather than an error card. A re-run of a report
+  // already counted this month passes (reportCounted), and nothing is SPENT
+  // until a report is actually served (below).
+  if (!internal && !ENT.canRunReport(ent)) {
+    logEvent("report_limit", { prop_type: typeOk, market: marketOf(addressOk) });
+    const next = new Date(Date.now());
+    const resets = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 1));
+    const resetsOn = resets.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+    const err = new Error(`You've run your ${FREE_REPORTS_CAP} free reports this month. Pro runs unlimited reports; your free ones start again on ${resetsOn}.`);
+    err.code = "report_limit";
+    err.resetsOn = resets.toISOString();
+    throw err;
+  }
+
+  if (!internal && CORPUS_RADIUS) {
+    corpusRadiusRows = await corpusRowsForType(typeOk, 2000);
+  }
+
+  // One search pipeline, shared with the bulk worker: cache, derivable
+  // window, daily cap, size memo, corpus retrieval, the billed call and
+  // every side effect that must see the WHOLE report. See runCompSearch.
+  // Start the pace's one read now, unawaited (it never rejects), so it is in
+  // hand by the time a stream opens. See searchPaceNow. Only a caller that
+  // reads progress has a stream to put it on.
+  if (onProgress) seedSearchPace();
+  searched = await runCompSearch({
+    address: addressOk, type: typeOk, note: noteOk, months: monthsOk,
+    maxComps: maxCompsOk, txFocus: txFocusOk, subjectSizeSqft: sizeOk,
+    subjectDetails: detailsOk, skipCache, plan: ent.plan,
+    experiment,
+    // The rows read above the gate closure — the search budget and the
+    // serialization blend see the SAME list, so the report the floored
+    // budget produces always carries the comps that justified it.
+    vaultRows,
+    countsDailyCap: countsDailyCapFor(ent, internal),
+    onBilledStart,
+    onProgress,
+  });
+  // SERIALIZE FIRST, SPEND SECOND: gate() runs the radius blend, gateReport,
+  // attachPropertyCoords and the vault/firm blend, any of which can throw, and
+  // a report that was never served must cost nothing. (The route spends the
+  // guest allowance only after this returns, for the same reason.)
+  const served = await gate(searched.report);
+  // Spend the allowance only now, with a report in hand, and only for a
+  // limited account running a report not already counted this month.
+  // reports_remaining rides on the report like exports_remaining does,
+  // so the page can say what is left without another round trip.
+  if (!internal && typeof ent.reportsRemaining === "number") {
+    let left = ent.reportsRemaining;
+    if (!ent.reportCounted && user && await recordReportRun(user.id, reportKey, Date.now())) left = Math.max(0, left - 1);
+    served.reports_remaining = left;
+    served.reports_cap = FREE_REPORTS_CAP;
+  }
+  return { served, searched, reportKey };
+}
+
+// ---------------------------------------------------------------------------
 // Bulk valuation — the job store and the worker (migration 036)
 //
 // A Pro member pastes or uploads a list of addresses and gets a value on each,
@@ -13541,40 +13894,61 @@ function round2(v) {
  * everybody, and a full desk must not be able to silently swallow a row from a
  * run the member already paid for.
  */
-async function saveBulkValuationToRecents(user, job, item, report, valued) {
-  const payload = {
-    // The shape index.html saves, field for field. A row written here has to
-    // be indistinguishable from one written by a search, or the report it
-    // reopens will render differently from every other one.
+// The recent-search payload for a report the SERVER ran (pulled out of
+// saveBulkValuationToRecents on 2026-12-03 so the Claude connector files its
+// reports the same way). The shape index.html saves, field for field. A row
+// written here has to be indistinguishable from one written by a search, or
+// the report it reopens will render differently from every other one.
+function recentPayloadFor({
+  address, type, note, months, txFocus, generatedAt, sizeSqft, asking, noi, capRate, details,
+}, report) {
+  return {
     meta: {
-      address: item.address,
-      type: job.property_type,
-      note: job.note || "",
-      months: job.months,
-      txFocus: job.tx_focus || "both",
-      // The date the row was valued at, which the reopened report values at
-      // too (index.html asOfOf). Without it the page used the wall clock, and
-      // a report leaning on its own sale drifted from its row as it aged.
-      generatedAt: (valued && valued.as_of) || new Date().toISOString(),
-      // The row's own facts (051) land where a hand-run report keeps them, so
-      // the reopened report shows its income approach, its asking-price
-      // check and its per-type details exactly as if they had been typed.
-      // `valued` is null for an unvalued row; the size then falls back to
-      // what the row itself carried.
+      address,
+      type,
+      note: note || "",
+      months,
+      txFocus: txFocus || "both",
+      // The date the report was valued at, which the reopened report values
+      // at too (index.html asOfOf). Without it the page used the wall clock,
+      // and a report leaning on its own sale drifted from its row as it aged.
+      generatedAt: generatedAt || new Date().toISOString(),
+      // The property's own facts (051) land where a hand-run report keeps
+      // them, so the reopened report shows its income approach, its
+      // asking-price check and its per-type details exactly as if they had
+      // been typed.
       subject: {
-        sizeMin: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
-        sizeMax: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
-        priceMin: (item.subject && item.subject.asking) || null,
-        priceMax: (item.subject && item.subject.asking) || null,
-        noi: (item.subject && item.subject.noi) || null,
-        capRate: (item.subject && item.subject.capRate) || null,
-        details: (item.subject && item.subject.details) || {},
+        sizeMin: sizeSqft || null,
+        sizeMax: sizeSqft || null,
+        priceMin: asking || null,
+        priceMax: asking || null,
+        noi: noi || null,
+        capRate: capRate || null,
+        details: details || {},
       },
       assumptions: null,
       curation: null,
     },
     data: report,
   };
+}
+
+async function saveBulkValuationToRecents(user, job, item, report, valued) {
+  const payload = recentPayloadFor({
+    address: item.address,
+    type: job.property_type,
+    note: job.note,
+    months: job.months,
+    txFocus: job.tx_focus,
+    generatedAt: valued && valued.as_of,
+    // `valued` is null for an unvalued row; the size then falls back to what
+    // the row itself carried.
+    sizeSqft: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
+    asking: item.subject && item.subject.asking,
+    noi: item.subject && item.subject.noi,
+    capRate: item.subject && item.subject.capRate,
+    details: item.subject && item.subject.details,
+  }, report);
   // portfolio-match.js owns "is this the same property" for both tables, so a
   // row filed here is the row a later hand-run absorbs rather than duplicates.
   //
@@ -13690,6 +14064,164 @@ async function runBulkJob(job, items, user, ent, opts) {
   } finally {
     bulkRunning.delete(String(job.id));
   }
+}
+
+/**
+ * Start a bulk run for a member and answer { status, body } (pulled out of
+ * POST /api/bulk on 2026-12-03 so the Claude connector starts runs through
+ * the same refusals). `input` is the route's body: { text, type, months,
+ * note, label, txFocus, subject }.
+ *
+ * The caller must already have passed openBulk's ladder (signed in,
+ * ent.canBulkValue, a database): nothing here asks again. A throw is the
+ * caller's 500.
+ */
+async function startBulkJob(user, ent, input) {
+  const { text, type, months, note, label, txFocus, subject } = input;
+  const typeOk = VAULT.PROPERTY_TYPES.find((t) => t === String(type));
+  if (!typeOk) {
+    return { status: 400, body: { error: `Pick a property type: ${VAULT.PROPERTY_TYPES.join(", ")}.` } };
+  }
+  // The single form's Focus select, for the whole job (2026-09-04).
+  // Refused by name rather than defaulted: the no-fallthrough rule.
+  const txOk = BULK.normalizeTxFocus(txFocus);
+  if (!txOk) {
+    return { status: 400, body: { error: "Focus must be sales, leases or both." } };
+  }
+  const monthsOk = ENT.clampLookback(months, ent);
+  const noteOk = String(note || "").trim().slice(0, 200);
+  const labelOk = String(label || "").trim().slice(0, 120);
+  const detailKeys = TYPE_COMP_FIELDS[typeOk].fields;
+
+  const parsed = BULK.parseAddressList(text, { max: ent.bulkMaxAddresses, detailKeys });
+  if (!parsed.rows.length) {
+    return { status: 400, body: {
+      error: "No usable addresses in that list.",
+      skipped: parsed.skipped, warnings: parsed.warnings,
+    } };
+  }
+  // The form's per-property fields (size, asking price, NOI, cap rate,
+  // the type's details) apply to a ONE-address run only — they
+  // describe a property, and a list's rows bring their own through
+  // the upload's columns. Whitelisted twice: normalizeSubject to the
+  // type's keys, then sanitizeSubjectDetails for the enum values,
+  // exactly as /api/comps treats subjectDetails.
+  if (parsed.rows.length === 1 && subject && typeof subject === "object") {
+    const one = parsed.rows[0];
+    const s = BULK.normalizeSubject(subject, detailKeys);
+    if (s) one.subject = { ...(one.subject || {}), ...s };
+    const sz = Number(subject.sizeSqft);
+    if (sz > 0 && !one.size_sqft) one.size_sqft = Math.round(sz);
+  }
+  for (const r of parsed.rows) {
+    if (r.subject && r.subject.details) {
+      const clean = sanitizeSubjectDetails(typeOk, r.subject.details);
+      if (Object.keys(clean).length) r.subject.details = clean; else delete r.subject.details;
+      if (!Object.keys(r.subject).length) r.subject = null;
+    }
+  }
+
+  // One live job per member. Checked against the DATABASE, and a
+  // stalled one is reaped first so a deploy mid-run cannot lock
+  // somebody out of their own tool until the stall window expires.
+  const live = await reapStalledBulkJob(user.id, await activeBulkJob(user.id));
+  if (live && live.status === "running") {
+    return { status: 409, body: {
+      error: "A bulk run is already going. Wait for it to finish, or cancel it first.",
+      code: "job_running", job: bulkJobRow(live),
+    } };
+  }
+
+  // The per-member daily ceiling. Checked BEFORE the job is created,
+  // so a refusal costs nothing and leaves nothing to clean up — and
+  // refusing the whole list rather than quietly running the part that
+  // fits, because a list silently shortened reads as a list fully
+  // valued. It says how many are left and when it resets, which is
+  // what makes it actionable rather than merely a wall.
+  //
+  // Fails OPEN on a read error: a member must not be locked out of a
+  // tool they pay for because one count query failed, and
+  // one-job-at-a-time plus the 50-address cap still bound the damage.
+  let usedToday = 0;
+  try {
+    usedToday = await bulkAddressesUsedToday(user.id, BULK_DAILY_ADDRESSES);
+  } catch (err) {
+    console.error("bulk daily count failed (allowing the run):", err.message);
+  }
+  const leftToday = Math.max(0, BULK_DAILY_ADDRESSES - usedToday);
+  if (parsed.rows.length > leftToday) {
+    return { status: 429, body: {
+      error: leftToday === 0
+        ? `You have valued ${BULK_DAILY_ADDRESSES} addresses today, which is the daily limit. It resets at midnight UTC.`
+        : `That list is ${parsed.rows.length} addresses and you have ${leftToday} left today (the daily limit is ${BULK_DAILY_ADDRESSES}). Trim the list, or come back after midnight UTC.`,
+      code: "daily_limit",
+      left_today: leftToday,
+      daily_limit: BULK_DAILY_ADDRESSES,
+    } };
+  }
+
+  // Checked HERE, before a job exists, because callAnthropicOnce has
+  // no key guard of its own — /api/comps guards at the route and this
+  // is the second route that reaches it. Without this a keyless
+  // deployment would create a job and then fire fifty outbound
+  // requests carrying an empty key, one per address.
+  if (!providerApiKey()) {
+    return { status: 503, body: {
+      error: `Server is missing the ${PROVIDER.apiKeyEnv} environment variable.`,
+    } };
+  }
+
+  const now = new Date().toISOString();
+  // tx_focus and subject (migration 051) are named ONLY when they
+  // carry a non-default value, so a default run still starts against
+  // a schema 051 has not reached; a run that USES them 400s at
+  // PostgREST into the 503 below until it has. Migrate first anyway.
+  const jobRows = await sbRequest("POST", "bulk_jobs", {
+    user_id: user.id, property_type: typeOk, months: monthsOk,
+    note: noteOk, label: labelOk || null,
+    ...(txOk !== "both" ? { tx_focus: txOk } : {}),
+    status: "running", total: parsed.rows.length, done_count: 0,
+    heartbeat_at: now, created_at: now,
+  }, { prefer: "return=representation" });
+  const job = jobRows && jobRows[0];
+  if (!job) return { status: 503, body: { error: "Could not start that run. Please try again." } };
+
+  const itemRows = await sbRequest("POST", "bulk_job_items",
+    parsed.rows.map((r, i) => ({
+      job_id: job.id, user_id: user.id, position: i,
+      address: r.address, label: r.label, size_sqft: r.size_sqft,
+      ...(r.subject ? { subject: r.subject } : {}),
+      status: "queued", created_at: now,
+    })), { prefer: "return=representation" });
+  if (!Array.isArray(itemRows) || !itemRows.length) {
+    await patchBulkJob(user.id, job.id, { status: "failed", finished_at: new Date().toISOString() });
+    return { status: 503, body: { error: "Could not start that run. Please try again." } };
+  }
+
+  // Sorted once, for both consumers: the worker needs a defined order
+  // and the page needs the rows in the order they were pasted.
+  // PostgREST returns an insert's rows in insertion order today; that
+  // is not something to depend on for a list somebody is reading.
+  const ordered = itemRows.slice().sort((a, b) => a.position - b.position);
+
+  logEvent("bulk_start", { prop_type: typeOk, source: parsed.header ? "upload" : "paste" });
+  // Fire and forget, deliberately: the run outlives this request by
+  // half an hour, so awaiting it would hold a socket open for the
+  // whole job and time out long before it finished. The member closes
+  // the tab; the rows land anyway.
+  runBulkJob(job, ordered, user, ent)
+    .catch((err) => console.error("bulk job crashed:", err.message));
+
+  const startedItems = ordered.map(bulkItemRow);
+  return { status: 200, body: {
+    job: bulkJobRow(job),
+    items: startedItems,
+    // So the bar opens with its estimate instead of waiting four
+    // seconds for the first poll to bring one.
+    progress: await bulkProgressFor(job, startedItems),
+    skipped: parsed.skipped, warnings: parsed.warnings,
+    duplicates: parsed.duplicates, truncated: parsed.truncated,
+  } };
 }
 
 // ---------------------------------------------------------------------------
@@ -19443,10 +19975,12 @@ function renderLeadershipPageHTML(signedIn) {
 // its date stale or restamped the other, which had not changed. Move a date
 // only when THAT document's text changes.
 const TERMS_UPDATED = "August 14, 2026";
-// The Privacy Policy last changed when its Google Fonts line began to name
-// email as well as pages (November 15, 2026). The line itself joined the
-// list of outside services the evening before.
-const PRIVACY_UPDATED = "November 15, 2026";
+// The Privacy Policy last changed for the Claude connector (December 3,
+// 2026): Anthropic as a recipient when a member connects Claude, the loan
+// figures its collateral check reads once, and the cn_oauth_resume cookie.
+// Before that, when its Google Fonts line began to name email as well as
+// pages (November 15, 2026).
+const PRIVACY_UPDATED = "December 3, 2026";
 
 function renderTermsPageHTML(signedIn) {
   const title = "Terms of Service | CompNinja";
@@ -19564,6 +20098,9 @@ function renderPrivacyPageHTML(signedIn) {
     `stored, and they are not visible to any other user. The sole exception is your own portfolio: ` +
     `saving a report to a signed-in account stores these inputs in that account so your analysis can be ` +
     `restored across devices.</p>` +
+    `<p>One other exception: if you connect Claude to your account (see Section 4) and ask it to check a loan against one of ` +
+    `your reports, Claude sends us the loan amount, purchase price and loan-to-value limit you give it. ` +
+    `We use them once to answer and do not store them.</p>` +
 
     `<h2>3. How We Use Information</h2>` +
     `<p>We use the information described above to generate your reports; to connect broker-opinion ` +
@@ -19582,6 +20119,14 @@ function renderPrivacyPageHTML(signedIn) {
     `<li><strong>Google</strong> (Gemini) may perform the AI-assisted comparable search. It receives ` +
     `the same information as Anthropic above, and does not receive the financial inputs described in ` +
     `Section 2.</li>` +
+    // The Claude connector (2026-12-03; .claude/rules/mcp.md). Off unless
+    // MCP=on, and only for a member who connects it: what Claude asks for
+    // leaves in a tool result to Anthropic, under the member's own terms.
+    `<li><strong>Anthropic</strong>, the maker of Claude, also receives information if you connect Claude ` +
+    `to your CompNinja account. The reports, comps and other data you ask Claude for are then sent to ` +
+    `Anthropic, under the terms of your own Claude account. Your own private comps are sent in full only ` +
+    `if you allow it when you connect; otherwise, and always for comps other members of your firm share ` +
+    `with you, they are sent only as anonymized figures, without addresses or sale prices.</li>` +
     `<li><strong>Supabase</strong> provides database hosting, and <strong>Render</strong> provides ` +
     `application hosting.</li>` +
     `<li><strong>Stripe</strong> processes subscription payments. Card details are provided by you ` +
@@ -19610,7 +20155,10 @@ function renderPrivacyPageHTML(signedIn) {
     `allowance for visitors without an account; and <code>cn_vid</code>, an httpOnly cookie holding a ` +
     `random identifier so that our own usage statistics can tell one visit apart from another; and, only ` +
     `for the duration of a sign-in with Google, <code>cn_gstate</code>, a short-lived httpOnly cookie that ` +
-    `protects that sign-in against forgery and expires within minutes. The ` +
+    `protects that sign-in against forgery and expires within minutes; and, when that sign-in starts ` +
+    `from the page that connects Claude to your account, <code>cn_oauth_resume</code>, a short-lived ` +
+    `httpOnly cookie holding that page's address so the sign-in can bring you back to it, which also ` +
+    `expires within minutes. The ` +
     `<code>cn_vid</code> identifier is a random number: it is not derived from your IP address, your device, or anything else ` +
     `about you, and it is never combined with data from other sites. For the free-search allowance the ` +
     `Service also stores a one-way hashed form of your IP address; the address itself is not retained. ` +
@@ -22689,18 +23237,17 @@ async function attachCitedCounts(rows) {
 // page's #trunc line says so out loud once a book reaches it.
 const VAULT_READ_MAX = 1000;
 
-async function vaultReadPayload(req, params) {
-  const user = await getSessionUser(req);
-  if (!user) return { status: 401, body: { error: "Not signed in." } };
-  const q = params || new URLSearchParams();
-  const limit = Math.min(Math.max(parseInt(q.get("limit"), 10) || 200, 1), VAULT_READ_MAX);
-  const offset = Math.max(parseInt(q.get("offset"), 10) || 0, 0);
-  const market = (q.get("market") || "").trim().slice(0, 80);
-  const type = (q.get("type") || "").trim().slice(0, 40);
-
+// The one read of a member's own vault comps, as a PostgREST path (pulled out
+// of vaultReadPayload on 2026-12-03 for the Claude connector's comp list).
+// limit and offset are clamped again here, which changes nothing for
+// vaultReadPayload's already-clamped values and means no second caller can put
+// anything but a whole number into the address.
+function ownCompsQuery(userId, { market = "", type = "", limit = 200, offset = 0 } = {}) {
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 200, 1), VAULT_READ_MAX);
+  const off = Math.max(parseInt(offset, 10) || 0, 0);
   // Scoped by user_id FIRST and always. One broker must not see another
   // broker's vault any more than the public may.
-  let query = `broker_comps?user_id=eq.${encodeURIComponent(user.id)}`;
+  let query = `broker_comps?user_id=eq.${encodeURIComponent(userId)}`;
   if (market) query += `&market=eq.${encodeURIComponent(market)}`;
   if (type && VAULT.PROPERTY_TYPES.includes(type)) {
     query += `&property_type=eq.${encodeURIComponent(type)}`;
@@ -22710,7 +23257,20 @@ async function vaultReadPayload(req, params) {
   // of the window, and on a book past `limit` the block would push the oldest
   // DATED comps off the dashboard entirely. `id.asc` makes the order unique,
   // so the offset pages stably inside a date tie (the export's own rule).
-  query += `&order=deal_date.desc.nullslast,id.asc&limit=${limit}&offset=${offset}`;
+  query += `&order=deal_date.desc.nullslast,id.asc&limit=${lim}&offset=${off}`;
+  return query;
+}
+
+async function vaultReadPayload(req, params) {
+  const user = await getSessionUser(req);
+  if (!user) return { status: 401, body: { error: "Not signed in." } };
+  const q = params || new URLSearchParams();
+  const limit = Math.min(Math.max(parseInt(q.get("limit"), 10) || 200, 1), VAULT_READ_MAX);
+  const offset = Math.max(parseInt(q.get("offset"), 10) || 0, 0);
+  const market = (q.get("market") || "").trim().slice(0, 80);
+  const type = (q.get("type") || "").trim().slice(0, 40);
+
+  const query = ownCompsQuery(user.id, { market, type, limit, offset });
 
   const [entR, compsR, uploadsR, profileR, firmR, sharedR, brandR] = await Promise.allSettled([
     entitlementsFor(req),
@@ -23046,31 +23606,39 @@ async function refreshSharedComp(user, compId) {
 //   - The lookback filter is honesty as much as relevance: a report says it
 //     covers N months, so an older comp would quietly widen the window the
 //     valuation is drawn from.
-//   - [] on any failure.
+//   - [] on any failure (orgCompsForReport, below).
+//
+// orgCompRowsFor is the read, and it THROWS (split on 2026-12-03): [] on error
+// is right for a blend and wrong for a list a member reads, where "your firm
+// has none" and "we could not look" must not be the same answer. The guards
+// that answer [] without a read (no database, no vault, no firm) stay here.
+async function orgCompRowsFor(user, ent, { market, type, months }) {
+  if (!DB_CONFIGURED) return [];
+  if (!ent || !ent.canUseVault) return [];
+  if (!market || !type || !user) return [];
+  const memberships = await orgMembershipsFor(user);
+  const orgIds = ORG.activeOrgIds(memberships, user.email);
+  if (!orgIds.length) return [];
+
+  const cutoff = new Date(Date.now() - Math.max(1, Number(months) || 12) * 31 * 24 * 3600 * 1000)
+    .toISOString().slice(0, 10);
+  const rows = await sbRequest("GET",
+    `org_comps?org_id=in.(${pgInList(orgIds)})` +
+    `&market=eq.${encodeURIComponent(market)}` +
+    `&property_type=eq.${encodeURIComponent(type)}` +
+    `&deal_date=gte.${cutoff}` +
+    `&shared_by_user_id=neq.${encodeURIComponent(user.id)}` +
+    `&order=deal_date.desc&limit=50`);
+  if (!Array.isArray(rows) || !rows.length) return [];
+
+  const firms = await orgsByIds(rows.map((r) => r.org_id));
+  return rows.map((r) => ({
+    ...r, firm: (firms.get(String(r.org_id)) || {}).name || "",
+  }));
+}
 async function orgCompsForReport(ent, user, { market, type, months }) {
   try {
-    if (!DB_CONFIGURED) return [];
-    if (!ent || !ent.canUseVault) return [];
-    if (!market || !type || !user) return [];
-    const memberships = await orgMembershipsFor(user);
-    const orgIds = ORG.activeOrgIds(memberships, user.email);
-    if (!orgIds.length) return [];
-
-    const cutoff = new Date(Date.now() - Math.max(1, Number(months) || 12) * 31 * 24 * 3600 * 1000)
-      .toISOString().slice(0, 10);
-    const rows = await sbRequest("GET",
-      `org_comps?org_id=in.(${pgInList(orgIds)})` +
-      `&market=eq.${encodeURIComponent(market)}` +
-      `&property_type=eq.${encodeURIComponent(type)}` +
-      `&deal_date=gte.${cutoff}` +
-      `&shared_by_user_id=neq.${encodeURIComponent(user.id)}` +
-      `&order=deal_date.desc&limit=50`);
-    if (!Array.isArray(rows) || !rows.length) return [];
-
-    const firms = await orgsByIds(rows.map((r) => r.org_id));
-    return rows.map((r) => ({
-      ...r, firm: (firms.get(String(r.org_id)) || {}).name || "",
-    }));
+    return await orgCompRowsFor(user, ent, { market, type, months });
   } catch (err) {
     // Loud about the failure, quiet about the rows: the message may name a
     // column, never a comp.
@@ -23584,6 +24152,1204 @@ async function checkExploreCity(req, city, state) {
   return verdict;
 }
 
+// ---------------------------------------------------------------------------
+// The Claude connector's routes (2026-12-03; plan
+// docs/superpowers/plans/2026-12-03-mcp-connector.md §3; rules in
+// mcp-oauth.js, pages in mcp-consent-page.js, tables in migration 068).
+//
+// Discovery (RFC 9728, RFC 8414), registration (RFC 7591), the authorization
+// code with PKCE, refresh rotation, revocation (RFC 7009), and /mcp itself
+// (its tools are further down). Only when MCP=on; off, every path below
+// falls through to today's 404.
+//
+// What must stay true here:
+//   - DB only. Without a database, or before 068 has run, every route answers
+//     503 `not_ready`. Never a file (rule 4): a token on Render's disk is a
+//     member silently disconnected on the next deploy.
+//   - Nothing here reads x-admin-key or the admin cookie (rule 1), and /mcp
+//     reads no cookie at all.
+//   - GET /oauth/authorize WRITES NOTHING (rule 15). A code is minted only on
+//     the consent POST, after its Origin, its csrf MAC, a re-validation and a
+//     fresh entitlement check.
+//   - Limits key on the client or the member, never the IP: every Claude
+//     user arrives from Anthropic's same few addresses.
+//   - Every secret is stored hashed, and no secret but the RFC's one-time
+//     code is ever put in a URL.
+// ---------------------------------------------------------------------------
+const MCP_PATHS = new Set([
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+  "/.well-known/oauth-authorization-server",
+  "/oauth/register",
+  "/oauth/authorize",
+  "/oauth/token",
+  "/oauth/revoke",
+  "/mcp",
+]);
+function isMcpPath(p) { return MCP_PATHS.has(p); }
+const MCP_CLIENT_ID_RE = /^cnmcp_client_[A-Za-z0-9_-]{22}$/;
+const MCP_FORM_MAX = 16 * 1024;
+const MCP_BODY_MAX = 64 * 1024;
+const MCP_WINDOW_MS = 15 * 60 * 1000;
+const isoAt = (ms) => new Date(ms).toISOString();
+
+async function findMcpClient(clientId) {
+  // Only an id we minted reaches the database.
+  if (!MCP_CLIENT_ID_RE.test(String(clientId || ""))) return null;
+  const rows = await sbRequest("GET", `mcp_clients?client_id=eq.${encodeURIComponent(clientId)}&limit=1`);
+  return (rows && rows[0]) || null;
+}
+
+// Registrations nobody used within a day go, on a registration request (never
+// a timer: rule 12), at most every ten minutes per process. A client a member
+// has consented to is stamped `last_used_at` first, so it is never pruned.
+let mcpClientPruneAt = 0;
+async function pruneUnusedMcpClients() {
+  const now = Date.now();
+  if (now - mcpClientPruneAt < 10 * 60 * 1000) return;
+  mcpClientPruneAt = now;
+  const cutoff = isoAt(now - MCPOAUTH.UNUSED_CLIENT_TTL_MS);
+  try {
+    await sbRequest("DELETE", `mcp_clients?last_used_at=is.null&created_at=lt.${encodeURIComponent(cutoff)}`);
+  } catch (err) {
+    if (!mcpTablesMissing(err)) console.error("Pruning unused connector registrations failed:", err.message);
+  }
+}
+// Expired codes go on a token request, at most once a minute per process.
+let mcpCodePruneAt = 0;
+async function pruneExpiredMcpCodes() {
+  const now = Date.now();
+  if (now - mcpCodePruneAt < 60 * 1000) return;
+  mcpCodePruneAt = now;
+  try {
+    await sbRequest("DELETE", `mcp_codes?expires_at=lt.${encodeURIComponent(isoAt(now))}`);
+  } catch (err) {
+    if (!mcpTablesMissing(err)) console.error("Pruning expired connector codes failed:", err.message);
+  }
+}
+
+function handleMcpRoutes(req, res) {
+  const path = req.url.split("?")[0];
+  const send = (status, headers, body) => {
+    if (res.headersSent) return;
+    res.writeHead(status, headers);
+    res.end(body);
+  };
+  // OAuth answers are never cached (RFC 6749 §5.1), whatever they say.
+  const json = (status, obj, headers) => send(status, {
+    "content-type": "application/json", "cache-control": "no-store", pragma: "no-cache", ...(headers || {}),
+  }, JSON.stringify(obj));
+  const html = (status, page) => send(status, {
+    "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow",
+  }, page);
+  const redirect = (location) => send(302, { location, "cache-control": "no-store", pragma: "no-cache" }, "");
+  const errorPage = (status, title, message) => html(status, MCPPAGE.renderErrorPage({ title, message }));
+  const isPage = path === "/oauth/authorize";
+  const notReady = () => (isPage
+    ? errorPage(503, "Connecting Claude is not switched on yet", "Please try again later.")
+    : json(503, { error: "temporarily_unavailable", error_description: "The Claude connector is not switched on yet.", code: "not_ready" }));
+  const fail = (err) => {
+    if (res.headersSent) return;
+    if (err && err.tooLarge) return json(413, { error: "invalid_request", error_description: "The request is too large." });
+    if (mcpTablesMissing(err)) return notReady();
+    // The message is PostgREST's or ours: a path and a status, never a token
+    // (only hashes are ever sent to the database).
+    console.error(`Connector ${req.method} ${path} failed:`, err && err.message);
+    return isPage
+      ? errorPage(500, "Something went wrong", "Nothing was connected. Go back to Claude and try again.")
+      : json(500, { error: "server_error", error_description: "Something went wrong. Please try again." });
+  };
+  // A body read with a ceiling. Past it the rest is discarded and the request
+  // answered 413, rather than the socket destroyed with no answer at all.
+  const body = (max) => new Promise((resolve, reject) => {
+    let text = "";
+    let over = false;
+    req.setEncoding("utf8");
+    req.on("data", (c) => { if (over) return; text += c; if (text.length > max) { over = true; text = ""; } });
+    req.on("end", () => (over ? reject(Object.assign(new Error("too large"), { tooLarge: true })) : resolve(text)));
+    req.on("error", reject);
+  });
+  // A token or revoke body: form-encoded per RFC 6749, JSON tolerated.
+  const formOf = (text) => {
+    if (/application\/json/i.test(String(req.headers["content-type"] || ""))) {
+      let o = null;
+      try { o = JSON.parse(text || "{}"); } catch (_) { o = null; }
+      const params = {};
+      if (o && typeof o === "object" && !Array.isArray(o)) {
+        for (const [k, v] of Object.entries(o)) if (typeof v === "string") params[k] = v;
+      }
+      return { params, repeated: [] };
+    }
+    return MCPOAUTH.readParams(new URLSearchParams(text));
+  };
+  const empty = (status, headers) => send(status, headers || {}, "");
+  // /mcp's progress stream (2026-12-03): openSse's headers, written frame by
+  // frame by the tool that streams. Null once anything has been sent. A write
+  // after the client has gone is dropped, never thrown: the search goes on.
+  const stream = () => {
+    if (res.headersSent) return null;
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    let closed = false;
+    res.on("close", () => { closed = true; });
+    const write = (s) => {
+      if (closed || res.writableEnded) return;
+      try { res.write(s); } catch (_) { closed = true; }
+    };
+    return {
+      write,
+      end: (s) => {
+        if (s) write(s);
+        closed = true;
+        if (!res.writableEnded) { try { res.end(); } catch (_) { /* the client is gone */ } }
+      },
+      onClose: (fn) => res.on("close", fn),
+    };
+  };
+  const h = { json, html, redirect, errorPage, body, formOf, empty, stream };
+
+  if (!DB_CONFIGURED) { req.resume(); return notReady(); }
+
+  if (path.startsWith("/.well-known/")) return mcpMetadata(req, h, path);
+  let run = null;
+  if (path === "/oauth/register") run = mcpRegister(req, h);
+  else if (path === "/oauth/authorize" && req.method === "GET") run = mcpAuthorizeGet(req, h);
+  else if (path === "/oauth/authorize" && req.method === "POST") run = mcpAuthorizePost(req, h);
+  else if (path === "/oauth/authorize") { req.resume(); return json(405, { error: "invalid_request" }, { allow: "GET, POST" }); }
+  else if (path === "/oauth/token") run = mcpToken(req, h);
+  else if (path === "/oauth/revoke") run = mcpRevoke(req, h);
+  else run = mcpEndpoint(req, h);
+  run.catch(fail);
+}
+
+// RFC 9728 and RFC 8414. Public, credential-free, GET only, so CORS is open
+// on these two documents and nowhere else here.
+function mcpMetadata(req, h, path) {
+  const cors = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, OPTIONS",
+    "access-control-allow-headers": "mcp-protocol-version",
+  };
+  if (req.method === "OPTIONS") return h.empty(204, { ...cors, "access-control-max-age": "600" });
+  if (req.method !== "GET" && req.method !== "HEAD") { req.resume(); return h.json(405, { error: "invalid_request" }, { ...cors, allow: "GET, OPTIONS" }); }
+  const doc = path === "/.well-known/oauth-authorization-server"
+    ? MCPOAUTH.authorizationServerMetadata(SITE_URL)
+    : MCPOAUTH.protectedResourceMetadata(SITE_URL);
+  return h.json(200, doc, { ...cors, "cache-control": "public, max-age=300" });
+}
+
+// POST /oauth/register (RFC 7591). Anybody may register; whatever they
+// register can only ever receive a code at Claude's own callback.
+async function mcpRegister(req, h) {
+  if (req.method !== "POST") { req.resume(); return h.json(405, { error: "invalid_request" }, { allow: "POST" }); }
+  // One limiter for the whole site, not per IP: Claude registers from shared
+  // addresses, so a per-IP limit would be a per-Anthropic one.
+  if (rateLimited("oauthreg", 200, MCP_WINDOW_MS)) {
+    req.resume();
+    return h.json(429, { error: "temporarily_unavailable", error_description: "Too many registrations. Please try again shortly." }, { "retry-after": "60" });
+  }
+  const text = await h.body(MCP_FORM_MAX);
+  let parsed = null;
+  try { parsed = JSON.parse(text || "null"); } catch (_) {
+    return h.json(400, { error: "invalid_client_metadata", error_description: "The registration must be JSON." });
+  }
+  const v = MCPOAUTH.validateRegistration(parsed);
+  if (!v.ok) return h.json(400, { error: v.error, error_description: v.description });
+  await pruneUnusedMcpClients();
+  const clientId = MCPOAUTH.mintClientId();
+  const secret = v.value.authMethod === "none" ? "" : MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.clientSecret);
+  const issued = Date.now();
+  await sbRequest("POST", "mcp_clients", {
+    client_id: clientId,
+    secret_hash: secret ? MCPOAUTH.hashSecret(secret) : null,
+    auth_method: v.value.authMethod,
+    client_name: v.value.clientName || null,
+    redirect_uris: v.value.redirectUris,
+    created_at: isoAt(issued),
+  }, { prefer: "return=minimal" });
+  return h.json(201, {
+    client_id: clientId,
+    client_id_issued_at: Math.floor(issued / 1000),
+    client_name: v.value.clientName || undefined,
+    redirect_uris: v.value.redirectUris,
+    grant_types: MCPOAUTH.GRANT_TYPES.slice(),
+    response_types: ["code"],
+    token_endpoint_auth_method: v.value.authMethod,
+    ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+  });
+}
+
+// GET /oauth/authorize: which page the member sees. Reads only (rule 15): a
+// prerender, a link scanner or a refresh of this page can never mint a code.
+async function mcpAuthorizeGet(req, h) {
+  const { params, repeated } = MCPOAUTH.readParams(new URL(req.url, "http://localhost").searchParams);
+  const clientId = String(params.client_id || "").slice(0, 64);
+  if (rateLimited("oauthauthz:" + clientId, 300, MCP_WINDOW_MS)) {
+    return h.errorPage(429, "Too many attempts", "Please wait a few minutes, then connect again from Claude.");
+  }
+  const client = await findMcpClient(clientId);
+  const v = MCPOAUTH.validateAuthorize(params, { client, resource: MCP_RESOURCE, repeated });
+  // A bad client or redirect is never redirected to (RFC 6749 §4.1.2.1).
+  if (!v.ok && v.fatal) return h.errorPage(400, "This connection link cannot be used", `${v.description} Go back to Claude and connect again.`);
+  if (!v.ok) {
+    return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+      redirectUri: v.redirectUri, error: v.error, description: v.description, state: v.state, iss: SITE_URL,
+    }));
+  }
+  const a = v.value;
+  const user = await getSessionUser(req);
+  if (!user) {
+    // "Continue with Google" comes back here through cn_oauth_resume (the
+    // callback otherwise always lands on "/").
+    const resume = MCPOAUTH.safeResumePath(req.url);
+    const googleHref = GOOGLE_OAUTH_CONFIGURED && resume ? `/auth/google?next=${encodeURIComponent(resume)}` : "";
+    return h.html(200, MCPPAGE.renderSignInPage({ googleHref }));
+  }
+  const cancelHref = MCPOAUTH.authorizeRedirectUrl({
+    redirectUri: a.redirect_uri, error: "access_denied", state: a.state, iss: SITE_URL,
+  });
+  // Rule 1: the one place plans are decided, and never as an admin.
+  const ent = await getEntitlements(user, null, false);
+  if (!ent.canUseConnector) {
+    return h.html(200, MCPPAGE.renderNotEntitledPage({
+      email: user.email, cancelHref, unconfirmed: user.email_verified !== true,
+    }));
+  }
+  const csrf = MCPOAUTH.consentMac({
+    sessionHash: sha256Hex(parseCookies(req)[SESSION_COOKIE]),
+    clientId: a.client_id, redirectUri: a.redirect_uri, codeChallenge: a.code_challenge,
+    secret: MCP_CONSENT_SECRET, now: Date.now(),
+  });
+  return h.html(200, MCPPAGE.renderConsentPage({
+    email: user.email,
+    clientName: client.client_name || "",
+    returnHost: new URL(a.redirect_uri).host,
+    fields: { ...a, csrf },
+  }));
+}
+
+// POST /oauth/authorize: the member's Allow or Cancel. The only place a code
+// is minted.
+async function mcpAuthorizePost(req, h) {
+  const text = await h.body(MCP_FORM_MAX);
+  const refuse = (message) => h.errorPage(403, "This request was refused", message);
+  // Our own page, by Origin (or Referer). SameSite=Lax already keeps the
+  // session cookie off a cross-site POST; this and the MAC are two more locks.
+  if (!MCPOAUTH.consentOriginOk({
+    origin: req.headers.origin, referer: req.headers.referer, siteUrl: SITE_URL, host: req.headers.host,
+  })) {
+    return refuse("It did not come from CompNinja's own page. Go back to Claude and connect again.");
+  }
+  const sessionToken = parseCookies(req)[SESSION_COOKIE];
+  const user = sessionToken ? await getSessionUser(req) : null;
+  if (!user) return refuse("You are not signed in any more. Go back to Claude and connect again.");
+  if (rateLimited("oauthconsent:" + user.id, 30, MCP_WINDOW_MS)) {
+    return h.errorPage(429, "Too many attempts", "Please wait a few minutes, then connect again from Claude.");
+  }
+  const { params, repeated } = MCPOAUTH.readParams(new URLSearchParams(text));
+  const csrfOk = MCPOAUTH.checkConsentMac(params.csrf, {
+    sessionHash: sha256Hex(sessionToken),
+    clientId: params.client_id, redirectUri: params.redirect_uri, codeChallenge: params.code_challenge,
+    secret: MCP_CONSENT_SECRET, now: Date.now(),
+  });
+  if (!csrfOk) return refuse("This page has expired or was not made for you. Go back to Claude and connect again.");
+  // Everything the GET checked, checked again: the hidden fields are the
+  // browser's, and the client may have been pruned since.
+  const client = await findMcpClient(String(params.client_id || ""));
+  const v = MCPOAUTH.validateAuthorize(params, { client, resource: MCP_RESOURCE, repeated });
+  if (!v.ok && v.fatal) return h.errorPage(400, "This connection link cannot be used", `${v.description} Go back to Claude and connect again.`);
+  if (!v.ok) {
+    return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+      redirectUri: v.redirectUri, error: v.error, description: v.description, state: v.state, iss: SITE_URL,
+    }));
+  }
+  const a = v.value;
+  if (params.decision !== "allow") {
+    return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+      redirectUri: a.redirect_uri, error: "access_denied", state: a.state, iss: SITE_URL,
+    }));
+  }
+  // A fresh answer, never the one the page was drawn with: a plan can lapse
+  // in the fifteen minutes a csrf lives.
+  const ent = await getEntitlements(user, null, false);
+  if (!ent.canUseConnector) {
+    return h.html(403, MCPPAGE.renderNotEntitledPage({
+      email: user.email,
+      cancelHref: MCPOAUTH.authorizeRedirectUrl({ redirectUri: a.redirect_uri, error: "access_denied", state: a.state, iss: SITE_URL }),
+      unconfirmed: user.email_verified !== true,
+    }));
+  }
+  const now = Date.now();
+  // The client is stamped used FIRST, so the day-old-and-unused prune can
+  // never cascade away a consent that was just given.
+  await sbRequest("PATCH", `mcp_clients?client_id=eq.${encodeURIComponent(a.client_id)}`,
+    { last_used_at: isoAt(now) }, { prefer: "return=minimal" });
+  const scope = MCPOAUTH.grantScope(params.private_comps === "1");
+  const grants = await sbRequest("POST", "mcp_grants", {
+    user_id: user.id, client_id: a.client_id, scope,
+    created_at: isoAt(now), expires_at: isoAt(now + MCPOAUTH.GRANT_TTL_MS),
+  }, { prefer: "return=representation" });
+  const grant = grants && grants[0];
+  if (!grant || !grant.id) throw new Error("connector grant insert returned no row");
+  const code = MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.code);
+  await sbRequest("POST", "mcp_codes", {
+    code_hash: MCPOAUTH.hashSecret(code),
+    grant_id: grant.id, user_id: user.id, client_id: a.client_id,
+    redirect_uri: a.redirect_uri, code_challenge: a.code_challenge, scope, resource: a.resource,
+    expires_at: isoAt(now + MCPOAUTH.CODE_TTL_MS), created_at: isoAt(now),
+  }, { prefer: "return=minimal" });
+  // The code rides the redirect: RFC 6749 leaves no other way, and it is
+  // single-use, ten minutes long and useless without the PKCE verifier.
+  return h.redirect(MCPOAUTH.authorizeRedirectUrl({
+    redirectUri: a.redirect_uri, code, state: a.state, iss: SITE_URL,
+  }));
+}
+
+// The client a token or revoke request speaks for: client_secret_basic,
+// client_secret_post, or a public client's bare id. { client } or { error }.
+async function mcpClientFor(req, params) {
+  const basic = MCPOAUTH.parseBasicAuth(req.headers.authorization);
+  const clientId = basic ? basic.clientId : String(params.client_id || "");
+  if (basic && params.client_id && params.client_id !== basic.clientId) return { error: "invalid_request", basic };
+  if (!clientId) return { error: "invalid_client", basic };
+  const client = await findMcpClient(clientId);
+  if (!client) return { error: "invalid_client", basic };
+  if (client.secret_hash) {
+    const secret = basic ? basic.clientSecret : String(params.client_secret || "");
+    if (!secret || !MCPOAUTH.safeEqual(MCPOAUTH.hashSecret(secret), client.secret_hash)) return { error: "invalid_client", basic };
+  }
+  return { client, basic };
+}
+function mcpClientError(h, who) {
+  if (who.error === "invalid_request") return h.json(400, { error: "invalid_request", error_description: "Two different client ids." });
+  // RFC 6749 §5.2: a failed Basic attempt is answered with a Basic challenge.
+  return h.json(401, { error: "invalid_client", error_description: "Unknown client, or a wrong secret." },
+    who.basic ? { "www-authenticate": 'Basic realm="CompNinja"' } : undefined);
+}
+
+// POST /oauth/token: a code, or a refresh token, for a fresh pair.
+async function mcpToken(req, h) {
+  if (req.method !== "POST") { req.resume(); return h.json(405, { error: "invalid_request" }, { allow: "POST" }); }
+  const text = await h.body(MCP_FORM_MAX);
+  const { params, repeated } = h.formOf(text);
+  if (repeated.length) return h.json(400, { error: "invalid_request", error_description: "A parameter was repeated." });
+  const peek = MCPOAUTH.parseBasicAuth(req.headers.authorization);
+  const limitKey = String((peek && peek.clientId) || params.client_id || "").slice(0, 64);
+  if (rateLimited("oauthtok:" + limitKey, 300, MCP_WINDOW_MS)) {
+    return h.json(429, { error: "temporarily_unavailable", error_description: "Too many requests. Please try again shortly." }, { "retry-after": "60" });
+  }
+  const who = await mcpClientFor(req, params);
+  if (!who.client) return mcpClientError(h, who);
+  if (params.grant_type === "authorization_code") return mcpTokenFromCode(h, who.client, params);
+  if (params.grant_type === "refresh_token") return mcpTokenFromRefresh(h, who.client, params);
+  return h.json(400, { error: "unsupported_grant_type" });
+}
+
+const mcpInvalidGrant = (h, description) =>
+  h.json(400, { error: "invalid_grant", error_description: description || "The code or token is invalid, expired or already used." });
+
+async function mcpTokenFromCode(h, client, params) {
+  await pruneExpiredMcpCodes();
+  const code = String(params.code || "");
+  if (!MCPOAUTH.looksLike("code", code)) return mcpInvalidGrant(h);
+  const codeHash = MCPOAUTH.hashSecret(code);
+  const now = Date.now();
+  // Spent atomically: one UPDATE ... WHERE used_at IS NULL RETURNING. Two
+  // racing exchanges cannot both get a row.
+  const spent = await sbRequest("PATCH", `mcp_codes?code_hash=eq.${codeHash}&used_at=is.null`,
+    { used_at: isoAt(now) }, { prefer: "return=representation" });
+  const row = spent && spent[0];
+  if (!row) {
+    // Spent before (or never ours). A second spend means the code leaked, and
+    // whoever holds it may hold what the first spend bought: the grant goes,
+    // and every token with it.
+    const seen = await sbRequest("GET", `mcp_codes?code_hash=eq.${codeHash}&limit=1`);
+    if (seen && seen[0]) {
+      await revokeMcpGrant(seen[0].grant_id);
+      console.warn("Connector code presented twice: its grant was revoked.");
+    }
+    return mcpInvalidGrant(h);
+  }
+  const why =
+    row.client_id !== client.client_id ? "The code was issued to another client."
+    : row.redirect_uri !== String(params.redirect_uri || "") ? "redirect_uri does not match."
+    : !(Date.parse(row.expires_at) > now) ? "The code has expired."
+    : !MCPOAUTH.pkceS256Ok(String(params.code_verifier || ""), row.code_challenge) ? "code_verifier does not match."
+    : (params.resource && params.resource.replace(/\/+$/, "") !== row.resource) ? "Unknown resource."
+    : "";
+  if (why) {
+    // The code is spent either way; a failed exchange leaves its consent
+    // holding nothing, so it goes too rather than sit in Connected apps.
+    await revokeMcpGrant(row.grant_id);
+    return mcpInvalidGrant(h, why);
+  }
+  const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(row.grant_id)}&limit=1`);
+  const grant = grants && grants[0];
+  if (!grant || grant.revoked_at || !(Date.parse(grant.expires_at) > now)
+      || grant.user_id !== row.user_id || grant.client_id !== client.client_id) {
+    return mcpInvalidGrant(h);
+  }
+  return issueMcpTokens(h, grant, row.resource);
+}
+
+async function mcpTokenFromRefresh(h, client, params) {
+  const rt = String(params.refresh_token || "");
+  if (!MCPOAUTH.looksLike("refresh", rt)) return mcpInvalidGrant(h);
+  const rtHash = MCPOAUTH.hashSecret(rt);
+  const now = Date.now();
+  // Rotated atomically, like a code is spent.
+  const rotated = await sbRequest("PATCH",
+    `mcp_tokens?refresh_hash=eq.${rtHash}&rotated_at=is.null&revoked_at=is.null`,
+    { rotated_at: isoAt(now) }, { prefer: "return=representation" });
+  const row = rotated && rotated[0];
+  if (!row) {
+    // Reuse detection: a refresh token already traded in is being traded
+    // again, so one of the two holders is not Claude. The grant goes.
+    const seen = await sbRequest("GET", `mcp_tokens?refresh_hash=eq.${rtHash}&limit=1`);
+    if (seen && seen[0] && seen[0].rotated_at) {
+      await revokeMcpGrant(seen[0].grant_id);
+      console.warn("Connector refresh token replayed: its grant was revoked.");
+    }
+    return mcpInvalidGrant(h);
+  }
+  const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(row.grant_id)}&limit=1`);
+  const grant = grants && grants[0];
+  if (!grant || grant.client_id !== client.client_id || grant.user_id !== row.user_id) {
+    if (grant) await revokeMcpGrant(grant.id);
+    return mcpInvalidGrant(h);
+  }
+  // Refresh does not re-check Pro: a lapse refuses tool calls, and the
+  // connection survives a resubscribe. The grant's own 90 days still hold.
+  if (grant.revoked_at || !(Date.parse(grant.expires_at) > now) || !(Date.parse(row.refresh_expires_at) > now)) {
+    return mcpInvalidGrant(h);
+  }
+  // A narrower scope may be asked for; never a wider one.
+  if (params.scope) {
+    const asked = MCPOAUTH.parseScope(params.scope);
+    if (!asked.ok || asked.scopes.some((s) => !MCPOAUTH.hasScope(grant.scope, s))) {
+      return h.json(400, { error: "invalid_scope" });
+    }
+  }
+  return issueMcpTokens(h, grant, row.resource);
+}
+
+// A new access and refresh token for a live grant. Stored as hashes; the
+// only place either is ever written out is this JSON body.
+async function issueMcpTokens(h, grant, resource) {
+  const now = Date.now();
+  const grantEnds = Date.parse(grant.expires_at);
+  const accessEnds = Math.min(now + MCPOAUTH.ACCESS_TTL_MS, grantEnds);
+  const refreshEnds = Math.min(now + MCPOAUTH.REFRESH_TTL_MS, grantEnds);
+  const access = MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.access);
+  const refresh = MCPOAUTH.mintSecret(MCPOAUTH.PREFIX.refresh);
+  await sbRequest("POST", "mcp_tokens", {
+    grant_id: grant.id, user_id: grant.user_id,
+    access_hash: MCPOAUTH.hashSecret(access), refresh_hash: MCPOAUTH.hashSecret(refresh),
+    scope: grant.scope, resource,
+    access_expires_at: isoAt(accessEnds), refresh_expires_at: isoAt(refreshEnds),
+    created_at: isoAt(now),
+  }, { prefer: "return=minimal" });
+  // Best effort: Connected apps' "last used", nothing decides on it.
+  sbRequest("PATCH", `mcp_grants?id=eq.${encodeURIComponent(grant.id)}`, { last_used_at: isoAt(now) }, { prefer: "return=minimal" })
+    .catch((err) => console.error("Stamping a connector grant's last use failed:", err.message));
+  return h.json(200, MCPOAUTH.tokenResponse({
+    accessToken: access, refreshToken: refresh, scope: grant.scope, expiresInSec: (accessEnds - now) / 1000,
+  }));
+}
+
+// POST /oauth/revoke (RFC 7009). Either token withdraws the whole consent.
+// Answers 200 whether or not the token was ours (§2.2), so it tells nobody
+// which strings are live.
+async function mcpRevoke(req, h) {
+  if (req.method !== "POST") { req.resume(); return h.json(405, { error: "invalid_request" }, { allow: "POST" }); }
+  const text = await h.body(MCP_FORM_MAX);
+  const { params } = h.formOf(text);
+  const peek = MCPOAUTH.parseBasicAuth(req.headers.authorization);
+  const limitKey = String((peek && peek.clientId) || params.client_id || "").slice(0, 64);
+  if (rateLimited("oauthrev:" + limitKey, 300, MCP_WINDOW_MS)) {
+    return h.json(429, { error: "temporarily_unavailable" }, { "retry-after": "60" });
+  }
+  const who = await mcpClientFor(req, params);
+  if (!who.client) return mcpClientError(h, who);
+  const tok = String(params.token || "");
+  const col = MCPOAUTH.looksLike("access", tok) ? "access_hash"
+    : MCPOAUTH.looksLike("refresh", tok) ? "refresh_hash" : "";
+  if (col) {
+    const rows = await sbRequest("GET", `mcp_tokens?${col}=eq.${MCPOAUTH.hashSecret(tok)}&limit=1`);
+    const row = rows && rows[0];
+    if (row) {
+      const grants = await sbRequest("GET", `mcp_grants?id=eq.${encodeURIComponent(row.grant_id)}&limit=1`);
+      const grant = grants && grants[0];
+      // A client may only withdraw its own consents.
+      if (grant && grant.client_id === who.client.client_id) await revokeMcpGrant(grant.id);
+    }
+  }
+  return h.json(200, {});
+}
+
+// /mcp. No token, or a bad one, is a 401 pointing at the protected-resource
+// document, which is how Claude finds where to sign in. A signed-in call is
+// JSON-RPC (2026-12-03): mcp.js reads and words it, this owns the I/O.
+async function mcpEndpoint(req, h) {
+  // The spec's DNS-rebinding rule: a browser page on another origin is
+  // refused. An absent Origin is Anthropic's servers calling ours.
+  if (!MCPOAUTH.mcpOriginAllowed(req.headers.origin, SITE_URL)) {
+    req.resume();
+    return h.json(403, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Origin not allowed." } });
+  }
+  // Bearer only: no cookie, no admin key (rule 1).
+  const who = await userForBearer(req);
+  if (!who) {
+    req.resume();
+    const presented = Boolean(req.headers.authorization);
+    return h.json(401, presented
+      ? { error: "invalid_token", error_description: "The access token is missing, expired or revoked." }
+      : { error: "unauthorized", error_description: "Connect CompNinja in Claude's connector settings." },
+    { "www-authenticate": MCPOAUTH.wwwAuthenticate({ siteUrl: SITE_URL, invalidToken: presented }) });
+  }
+  if (rateLimited("mcp:" + who.user.id, 240, 60 * 1000)) {
+    req.resume();
+    return h.json(429, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Too many requests. Please slow down." } }, { "retry-after": "30" });
+  }
+  if (req.method !== "POST") {
+    req.resume();
+    return h.json(405, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Method not allowed." } }, { allow: "POST" });
+  }
+  // The spec's version header: absent is the oldest version, unknown a 400.
+  if (!MCP.protocolVersionFromHeader(req.headers["mcp-protocol-version"]).ok) {
+    req.resume();
+    return h.json(400, MCP.rpcError(null, MCP.ERR.INVALID_REQUEST, "Unsupported MCP-Protocol-Version."));
+  }
+  const msg = MCP.parseMessage(await h.body(MCP_BODY_MAX));
+  if (msg.kind === "error") return h.json(msg.status, msg.response);
+  // A notification, or a reply to a request we never send: accepted, with
+  // nothing to answer (the spec's 202).
+  if (msg.kind !== "request") return h.empty(202);
+  const { id, method, params } = msg;
+  if (method === "initialize") return h.json(200, MCP.rpcResult(id, MCP.initializeResult(params)));
+  if (method === "ping") return h.json(200, MCP.rpcResult(id, {}));
+  if (method === "tools/list") {
+    // Rule 1: the plan is getEntitlements', and never as an admin.
+    const ent = await getEntitlements(who.user, null, false);
+    return h.json(200, MCP.rpcResult(id, { tools: MCP.toolsFor(mcpVisibility(who, ent)) }));
+  }
+  if (method === "tools/call") return mcpToolsCall(req, h, who, id, params);
+  return h.json(200, MCP.rpcError(id, MCP.ERR.METHOD_NOT_FOUND, "Method not found"));
+}
+
+// ---------------------------------------------------------------------------
+// The connector's tools (2026-12-03; plan §6). What a tool may SAY is mcp.js's
+// (its header has the rules); this owns the reads, the search and the ledger.
+// Five things hold for every call:
+//   1. The plan is read again on EVERY call (getEntitlements, never as an
+//      admin, never a cookie), so a lapsed member's Claude stops at once.
+//   2. Every answer leaves through MCP.finishToolResult, refusals included:
+//      a result with isError and one plain sentence, never a JSON-RPC error.
+//   3. A value is computed from the served report (after
+//      finishReportForViewer, rule 2) and only then are the rows that may
+//      leave chosen (MCP.egressReport). A stored payload passes
+//      sharedPayloadForReader first, so no NOI or loan term leaves (rule 6).
+//   4. Nothing a member passes is logged: a console line carries the tool's
+//      name and an error's message, never an address or a loan figure.
+//   5. One mcp_calls row per call (the tool, the report id, which is a hash,
+//      and whether it bought a search). MCP_DAILY_SEARCHES reads it.
+// ---------------------------------------------------------------------------
+
+// A run_comp_report search, joined by any call with the same inputs while it
+// runs and answered from memory for ten minutes after (the "running" answer
+// tells Claude to call again). Per process, like every limiter here.
+const mcpReportJobs = new Map();
+const MCP_JOB_KEEP_MS = 10 * 60 * 1000;
+// Searches one member may have running through Claude at once.
+const MCP_JOBS_PER_MEMBER = 3;
+// How often a streamed call hears how far along it is, and the least gap
+// between two notices (a notice's progress must rise each time).
+const MCP_PROGRESS_TICK_MS = 5000;
+const MCP_PROGRESS_GAP_MS = 1000;
+const MCP_KEEPALIVE_MS = 15 * 1000;
+const MCP_NOT_FOUND = "No report with that ref was found for this account. Use list_reports to find it.";
+
+function mcpVisibility(who, ent) {
+  return {
+    // The consent box AND the plan: a lapsed vault hides the tool.
+    privateComps: who.grant.privateComps === true && ent.canUseVault === true,
+    collateral: MCP_COLLATERAL,
+  };
+}
+
+// Never rejects: a ledger that cannot be written must not fail an answer.
+function mcpLedger(who, tool, reportId, billed, ok) {
+  return sbRequest("POST", "mcp_calls", {
+    user_id: who.user.id, grant_id: who.grant.id, tool,
+    report_id: reportId || null, billed: billed === true, ok: ok !== false,
+    created_at: new Date().toISOString(),
+  }, { prefer: "return=minimal" }).catch((err) => console.error("Connector ledger write failed:", err.message));
+}
+
+// Billed searches started through Claude today (UTC). Fails OPEN, the bulk
+// ceiling's rule: one failed count must not lock a paying member out, and
+// MCP_JOBS_PER_MEMBER still bounds what a failure can let through.
+async function mcpBilledToday(userId) {
+  try {
+    const rows = await sbRequest("GET",
+      `mcp_calls?user_id=eq.${encodeURIComponent(userId)}&billed=is.true` +
+      `&created_at=gte.${encodeURIComponent(todayUTC() + "T00:00:00.000Z")}&select=id&limit=${MCP_DAILY_SEARCHES + 1}`);
+    return Array.isArray(rows) ? rows.length : 0;
+  } catch (err) {
+    console.error("Connector daily count failed (allowing the search):", err.message);
+    return 0;
+  }
+}
+
+// How one call answers: plain JSON, or (when the client accepts a stream and
+// sent a progress token) an SSE stream of progress notices that ends with the
+// result. The stream is opened only by a tool that waits on a search.
+function mcpResponder(req, h, id, params) {
+  const token = params && params._meta ? params._meta.progressToken : undefined;
+  const can = MCP.wantsStream(req.headers.accept, params);
+  let s = null;
+  let beat = null;
+  return {
+    open() {
+      if (!can || s) return Boolean(s);
+      s = h.stream();
+      if (!s) return false;
+      s.write(MCP.SSE_PREAMBLE);
+      beat = setInterval(() => s.write(MCP.SSE_KEEPALIVE), MCP_KEEPALIVE_MS);
+      s.onClose(() => clearInterval(beat));
+      return true;
+    },
+    onClose(fn) { if (s) s.onClose(fn); },
+    progress(progress, total, message) {
+      if (s) s.write(MCP.sseFrame(MCP.progressNotification(token, progress, total, message)));
+    },
+    finish(result) {
+      if (!s) return h.json(200, MCP.rpcResult(id, result));
+      clearInterval(beat);
+      return s.end(MCP.sseFrame(MCP.rpcResult(id, result)));
+    },
+  };
+}
+
+async function mcpToolsCall(req, h, who, id, params) {
+  const name = typeof params.name === "string" ? params.name : "";
+  const unknown = () => h.json(200, MCP.rpcError(id, MCP.ERR.INVALID_PARAMS, "Unknown tool."));
+  const listed = MCP.TOOLS.find((t) => t.name === name);
+  if (!listed) return unknown();
+  const checked = MCP.checkArgs(listed, params.arguments);
+  if (!checked.ok) return h.json(200, MCP.rpcError(id, MCP.ERR.INVALID_PARAMS, checked.message));
+  const args = checked.value;
+  const out = mcpResponder(req, h, id, params);
+  // `ledger` false means the call's row is written elsewhere (a search writes
+  // its own when it ends); `log` is the analytics row's dimensions.
+  const ctx = { who, args, out, ent: null, reportId: null, ledger: true, log: {} };
+  let result;
+  try {
+    ctx.ent = await getEntitlements(who.user,
+      name === "run_comp_report" ? reportIdFor({ address: args.address, type: args.property_type }) : null, false);
+    // A tool this grant does not see is unknown, the same answer either way.
+    if (!MCP.toolNamed(name, mcpVisibility(who, ctx.ent))) return unknown();
+    result = ctx.ent.canUseConnector
+      ? await MCP_TOOL_HANDLERS[name](ctx)
+      : MCP.toolError("CompNinja in Claude is part of Pro, and this account does not have Pro right now. Nothing was searched or read.");
+  } catch (err) {
+    console.error(`Connector tool ${name} failed:`, err && err.message);
+    result = MCP.toolError("Something went wrong on CompNinja's side. Please try again in a minute.");
+  }
+  if (ctx.ledger) mcpLedger(who, name, ctx.reportId, false, !result.isError);
+  logEvent("mcp_tool", { source: name, plan: ctx.ent ? ctx.ent.plan : "", ...ctx.log });
+  return out.finish(result);
+}
+
+// --- run_comp_report ---------------------------------------------------------
+
+function mcpJobKey(userId, input) {
+  return JSON.stringify([userId, input.address.toLowerCase(), input.type, input.months, input.txFocus,
+    input.subjectSizeSqft || 0, input.note, input.subjectDetails || {}]);
+}
+
+// Starts the search and registers it before anything is awaited, so a second
+// call in the same tick joins it rather than buying a second search.
+function mcpStartReportJob(key, { who, ent, input, asking, othersRunning }) {
+  const job = {
+    userId: who.user.id, startedAt: Date.now(), done: false, billed: false,
+    state: { phase: "starting", searches: 0, comps: 0 }, listeners: new Set(), settled: null,
+  };
+  const notify = () => { for (const fn of job.listeners) { try { fn(); } catch (_) { /* a closed stream */ } } };
+  mcpReportJobs.set(key, job);
+  job.settled = (async () => {
+    let outcome;
+    try {
+      // Counted now, refused only at the billed start (onBilledStart, below):
+      // a report CompNinja already holds stays free past the cap.
+      const overCap = (await mcpBilledToday(who.user.id)) + othersRunning >= MCP_DAILY_SEARCHES;
+      const { served, searched } = await runCompReport({
+        user: who.user, ent, internal: false, input,
+        onBilledStart: () => {
+          if (overCap) throw Object.assign(new Error("The connector's daily search limit is reached."), { code: "mcp_daily" });
+          job.billed = true;
+          job.state = MCP.trackProgress(job.state, { phase: "start" });
+          notify();
+        },
+        onProgress: (evt) => { job.state = MCP.trackProgress(job.state, evt); notify(); },
+      });
+      const asOf = Date.now();
+      // Filed under the member's recent searches exactly as a search on the
+      // page is (recentPayloadFor), so the ref reopens it on compninja.co.
+      let recentId = null;
+      try {
+        const found = Number(served.subject_size_sqft);
+        const saved = await saveRecentSearch(who.user.id, {
+          address: input.address, property_type: input.type, verifiedKey: "",
+          payload: recentPayloadFor({
+            address: input.address, type: input.type, note: input.note, months: input.months,
+            txFocus: input.txFocus, generatedAt: new Date(asOf).toISOString(),
+            sizeSqft: input.subjectSizeSqft || (found > 0 ? found : null),
+            asking, details: input.subjectDetails,
+          }, served),
+        });
+        recentId = saved ? saved.id : null;
+        logEvent("recent_add", { prop_type: input.type, market: marketOf(input.address), source: "mcp" });
+      } catch (err) {
+        console.error("Connector recent save failed:", err.message);
+      }
+      outcome = { ok: true, value: { served, kind: searched.kind, asOf, recentId } };
+    } catch (err) {
+      if (!["mcp_daily", "daily_cap", "report_limit"].includes(err && err.code)) {
+        console.error("Connector search failed:", err && err.message);
+        logEvent("search_failed", {
+          prop_type: input.type, market: marketOf(input.address), cached: false,
+          source: (err && err.timeoutCause) || "error",
+        });
+      }
+      outcome = { ok: false, error: err };
+    }
+    // The starting call's row, whatever became of that call, and awaited
+    // before the job counts as done so the next count sees it. Billed is
+    // whether the search was bought, which a failure after that still was.
+    await mcpLedger(who, "run_comp_report", input.reportKey, job.billed, outcome.ok);
+    job.done = true;
+    if (!outcome.ok) {
+      if (mcpReportJobs.get(key) === job) mcpReportJobs.delete(key);
+    } else {
+      setTimeout(() => { if (mcpReportJobs.get(key) === job) mcpReportJobs.delete(key); }, MCP_JOB_KEEP_MS).unref();
+    }
+    notify();
+    return outcome;
+  })();
+  return job;
+}
+
+function mcpWait(job, ms) {
+  let timer = null;
+  return Promise.race([
+    job.settled,
+    new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function mcpReportRefusal(err) {
+  const code = err && err.code;
+  if (code === "mcp_daily") {
+    return MCP.toolError(`This account has started ${MCP_DAILY_SEARCHES} new searches through Claude today, which is the daily limit. `
+      + "Reports CompNinja already holds still open at no cost (list_reports, get_report); the limit resets at midnight UTC.");
+  }
+  if (code === "daily_cap") return MCP.toolError("This site has reached its daily search limit. Please try again after midnight UTC.");
+  if (code === "report_limit") return MCP.toolError(err.message);
+  // The same guard /api/comps uses on what a member reads about a failure.
+  return MCP.toolError(clientErrorMessage(err) || "That search did not complete. Please try again.");
+}
+
+async function mcpRunCompReport(ctx) {
+  const { who, ent, args: a, out } = ctx;
+  const type = a.property_type;
+  ctx.log = { prop_type: type, market: marketOf(a.address) };
+  // The report form's rule (2026-11-28): a street with no city is in every
+  // town, and the address is how a building's own sale is matched to it.
+  if (VALUATION.missingCity(a.address)) {
+    return MCP.toolError("Add the city and state to the address, for example: 1200 W Industrial Blvd, Dallas, TX. Nothing was searched.");
+  }
+  if (!providerApiKey()) {
+    console.error(`Connector search refused: the server is missing ${PROVIDER.apiKeyEnv}.`);
+    return MCP.toolError("CompNinja cannot run a search right now. Nothing was searched; please try again later.");
+  }
+  // The page's own defaults: the type's recommended window and twelve comps,
+  // so a report run here and one run on the page share a cache entry.
+  const input = normalizeReportInput({
+    address: a.address, type, note: a.market_note || "",
+    months: a.lookback_months != null ? a.lookback_months : MCP.DEFAULT_LOOKBACK[type],
+    maxComps: 12, txFocus: a.transaction_focus || "both",
+    subjectSizeSqft: a.building_sf, subjectDetails: a.details || {},
+  }, ent, false);
+  ctx.reportId = input.reportKey;
+  const key = mcpJobKey(who.user.id, input);
+  let job = mcpReportJobs.get(key);
+  const joined = Boolean(job);
+  if (!job) {
+    const running = [...mcpReportJobs.values()].filter((j) => j.userId === who.user.id && !j.done).length;
+    if (running >= MCP_JOBS_PER_MEMBER) {
+      return MCP.toolError(`${MCP_JOBS_PER_MEMBER} searches are already running for this account through Claude. Wait for one to finish, then try again. Nothing was searched.`);
+    }
+    job = mcpStartReportJob(key, { who, ent, input, asking: a.asking_price, othersRunning: running });
+    ctx.ledger = false;
+  }
+
+  // Progress, when the client asked for it: elapsed seconds since the search
+  // began, a phase and counts (mcp.js rule 5), on a tick and on a change.
+  let stop = () => {};
+  if (!job.done && out.open()) {
+    let last = null;
+    let lastAt = 0;
+    const send = () => {
+      const f = MCP.progressFigures(last, (Date.now() - job.startedAt) / 1000, searchPaceNow().typical_ms / 1000);
+      if (last !== null && f.progress <= last) return;
+      last = f.progress;
+      lastAt = Date.now();
+      const state = joined && job.state.phase === "starting" ? { phase: "joined" } : job.state;
+      out.progress(f.progress, f.total, MCP.progressMessage(state));
+    };
+    send();
+    const tick = setInterval(send, MCP_PROGRESS_TICK_MS);
+    const onChange = () => { if (Date.now() - lastAt >= MCP_PROGRESS_GAP_MS) send(); };
+    job.listeners.add(onChange);
+    stop = () => { clearInterval(tick); job.listeners.delete(onChange); };
+    out.onClose(stop);
+  }
+  let settled;
+  try {
+    settled = await mcpWait(job, MCP_REPORT_WAIT_SECONDS * 1000);
+  } finally {
+    stop();
+  }
+  if (!settled) {
+    const { data, summary } = MCP.runningResult({ address: input.address, propertyType: type, retryAfterSeconds: 30 });
+    return MCP.finishToolResult({ ...data, report_id: input.reportKey, as_of: Date.now() }, { summary });
+  }
+  if (!settled.ok) return mcpReportRefusal(settled.error);
+  const { served, kind, asOf, recentId } = settled.value;
+  ctx.log.cached = joined || kind !== "fresh";
+  const netLease = VALUATION.isNetLease(input.type, input.subjectDetails);
+  // The same options a bulk row's value takes (runBulkItem), so the figure
+  // here, on the reopened report and on a bulk row are one number.
+  const valued = input.txFocus === "leases" ? null : BULK.valueFromReport(served, {
+    subjectSizeSqft: input.subjectSizeSqft, asOf, note: input.note, propertyType: input.type,
+    askingPrice: a.asking_price, address: input.address, txFocus: input.txFocus, netLease,
+    ownSaleOff: !OWN_SALE,
+  });
+  const shown = MCP.egressReport(served, { keepOwn: mcpVisibility(who, ent).privateComps });
+  const { data, summary } = MCP.shapeReport({
+    report: served, shown, valued,
+    ctx: { address: input.address, propertyType: input.type, txFocus: input.txFocus, months: input.months, netLease, servedFromCache: kind !== "fresh" },
+  });
+  return MCP.finishToolResult({
+    ...data, report_id: input.reportKey, as_of: asOf,
+    ref: MCP.refOf("recent", recentId), open_url: MCP.openUrlFor(SITE_URL, "recent", recentId),
+  }, { summary });
+}
+
+// --- a stored report (get_report, collateral_check) -------------------------
+
+function mcpShareRefusal(share, decision) {
+  if (decision.reason === "revoked") return "This report link was turned off by the person who sent it.";
+  // The address is not read back: the answer goes to Anthropic, not the page.
+  if (decision.reason === "verify_required") return "Confirm this account's email address on compninja.co to open reports shared with it.";
+  if (share.visibility === "org") return "This report was shared with a firm, and this account is not a member of it.";
+  return "This report was shared with specific people, and this account is not one of them.";
+}
+
+// A ref, opened and valued. Returns { error } or { bulk } or the report with
+// its value. Every read is scoped to the caller (another member's ref is "not
+// found"); a share is decided by report-access.js afresh on every call (rule
+// 5). Its view is not stamped: the member read it in Claude, not on the page.
+async function mcpOpenStored(who, ent, refText) {
+  const ref = MCP.parseRef(refText);
+  if (!ref) return { error: "That ref is not one CompNinja made. Use list_reports to find the report." };
+  if (ref.kind === "bulk") return { bulk: ref };
+  const ownScope = mcpVisibility(who, ent).privateComps;
+  let payload = null;
+  let keepOwn = ownScope;
+  let fallback = {};
+  if (ref.kind === "recent" || ref.kind === "property") {
+    const row = ref.kind === "recent"
+      ? await getRecentItem(who.user.id, ref.id)
+      : await getPortfolioItem(who.user.id, ref.id);
+    if (!row) return { error: MCP_NOT_FOUND };
+    if (!row.payload) {
+      return { error: "That report is past the last 10 CompNinja keeps in full. Run it again with run_comp_report; a search CompNinja ran recently comes back at no cost." };
+    }
+    payload = row.payload;
+    fallback = { address: row.address, type: row.property_type };
+  } else {
+    const rec = await getShareRecord(ref.id);
+    if (!rec) return { error: MCP_NOT_FOUND };
+    const orgIds = rec.share.visibility === "org" ? await activeOrgIdsFor(who.user) : [];
+    const decision = SHAREACCESS.canReadShare({ share: rec.share, viewers: rec.viewers, user: who.user, orgIds });
+    if (!decision.ok) return { error: mcpShareRefusal(rec.share, decision) };
+    payload = rec.payload;
+    // Only the sharer's own comps, and only to the sharer.
+    keepOwn = ownScope && rec.share.user_id != null && String(rec.share.user_id) === String(who.user.id);
+  }
+  const safe = sharedPayloadForReader(payload);
+  const meta = safe && safe.meta && typeof safe.meta === "object" ? safe.meta : {};
+  const report = safe && safe.data;
+  if (!report || typeof report !== "object" || !Array.isArray(report.comps)) {
+    return { error: "That report has no saved contents to read. Run it again with run_comp_report." };
+  }
+  const address = String(meta.address || fallback.address || "");
+  const type = String(meta.type || fallback.type || "");
+  const subject = meta.subject && typeof meta.subject === "object" ? meta.subject : {};
+  const details = subject.details && typeof subject.details === "object" ? subject.details : {};
+  const curation = meta.curation && typeof meta.curation === "object" ? meta.curation : {};
+  const txFocus = ["sales", "leases"].includes(meta.txFocus) ? meta.txFocus : "both";
+  const generated = Date.parse(meta.generatedAt);
+  const asOf = Number.isFinite(generated) ? generated : Date.now();
+  const netLease = VALUATION.isNetLease(type, details);
+  // The page's inputs for the page's figure, the member's own-sale switch
+  // included. Their exclusions and added comps are not applied (the tool's
+  // description says so), and the NOI is already gone (sharedPayloadForReader).
+  const valued = txFocus === "leases" ? null : BULK.valueFromReport(report, {
+    subjectSizeSqft: Number(subject.sizeMin) > 0 ? Number(subject.sizeMin) : null,
+    asOf, note: meta.note || "", propertyType: type, askingPrice: subject.priceMin,
+    address, addressTyped: meta.addressTyped, txFocus, netLease,
+    ownSaleOff: !OWN_SALE || curation.ownSaleOff === true,
+  });
+  const count = (v) => (Array.isArray(v) ? v.length : 0);
+  return {
+    ref, report, valued, keepOwn, address, type, txFocus, netLease, asOf,
+    months: meta.months, edits: count(curation.excluded) + count(curation.added),
+    reportId: address && type ? reportIdFor({ address, type }) : null,
+  };
+}
+
+async function mcpBulkAnswer(ctx, ref) {
+  const uid = ctx.who.user.id;
+  const job = await reapStalledBulkJob(uid, await getBulkJob(uid, ref.id));
+  if (!job) return MCP.toolError(MCP_NOT_FOUND);
+  const items = (await listBulkItems(uid, job.id)).map(bulkItemRow);
+  ctx.log = { prop_type: job.property_type };
+  const { data, summary } = MCP.shapeBulk({ job: bulkJobRow(job), items, progress: await bulkProgressFor(job, items) });
+  return MCP.finishToolResult({
+    ...data, report_id: null, as_of: job.finished_at || Date.now(),
+    ref: MCP.refOf("bulk", job.id), open_url: MCP.openUrlFor(SITE_URL, "bulk", job.id),
+  }, { summary });
+}
+
+async function mcpGetReport(ctx) {
+  const got = await mcpOpenStored(ctx.who, ctx.ent, ctx.args.ref);
+  if (got.error) return MCP.toolError(got.error);
+  if (got.bulk) return mcpBulkAnswer(ctx, got.bulk);
+  ctx.reportId = got.reportId;
+  ctx.log = { prop_type: got.type, cached: true };
+  const { data, summary } = MCP.shapeReport({
+    report: got.report, shown: MCP.egressReport(got.report, { keepOwn: got.keepOwn }), valued: got.valued,
+    ctx: { address: got.address, propertyType: got.type, txFocus: got.txFocus, months: got.months, netLease: got.netLease, servedFromCache: true },
+  });
+  const lines = [summary];
+  if (got.edits) {
+    lines.push(`The member edited this report on the page (${got.edits} comp${got.edits === 1 ? "" : "s"} excluded or added); `
+      + "those edits are not applied here, so these are the figures as searched.");
+  }
+  return MCP.finishToolResult({
+    ...data, kind: "report", bulk: null, report_id: got.reportId, as_of: got.asOf,
+    ref: MCP.refOf(got.ref.kind, got.ref.id), open_url: MCP.openUrlFor(SITE_URL, got.ref.kind, got.ref.id),
+  }, { summary: lines.join("\n") });
+}
+
+// --- collateral_check -----------------------------------------------------------
+//
+// The loan, price and limit a member types into Claude are private finances
+// (rule 6): they are read here, answered, and dropped. Nothing below stores,
+// logs or forwards them; the ledger row is the tool's name and the report id.
+async function mcpCollateralCheck(ctx) {
+  const a = ctx.args;
+  const got = await mcpOpenStored(ctx.who, ctx.ent, a.report_ref);
+  if (got.error) return MCP.toolError(got.error);
+  if (got.bulk) return MCP.toolError("collateral_check reads one report: use a recent:, property: or share: ref (each row of a bulk run carries one).");
+  ctx.reportId = got.reportId;
+  ctx.log = { prop_type: got.type };
+  const envelope = {
+    report_id: got.reportId, as_of: got.asOf,
+    ref: MCP.refOf(got.ref.kind, got.ref.id), open_url: MCP.openUrlFor(SITE_URL, got.ref.kind, got.ref.id),
+  };
+  const v = got.valued;
+  // The report's own answer: a rent or a cap rate is not a dollar value.
+  if (got.txFocus === "leases") return MCP.toolError("That report is a leases-only search, so it has no sale value to read a loan against.", envelope);
+  if (got.netLease) {
+    return MCP.toolError("A net-leased property is valued on its NOI, which never leaves the member's browser, so this report has no dollar value "
+      + "to read a loan against here. The Collateral Check on the report page reads it.", envelope);
+  }
+  if (!v || !(Number(v.value_likely) > 0)) {
+    return MCP.toolError("That report has no dollar value to read a loan against (no priced sale comps, or no building size).", envelope);
+  }
+  // The figures the report quotes (shapeReport's), never a fourth.
+  const hero = (x) => (Number(x) > 0 ? VALUATION.heroRound(Number(x)) : null);
+  const money = MCP.moneyIn(got.report.currency);
+  const loan = { loan: a.loan_amount, price: a.purchase_price, limitPct: a.ltv_limit_pct };
+  const s = COLLATERAL.summarize({ ...loan, value: { low: hero(v.value_low), likely: hero(v.value_likely), high: hero(v.value_high) } });
+  let compsOnly = null;
+  if (v.own_sale && v.own_sale.anchored && Number(v.comps_likely) > 0) {
+    const cs = COLLATERAL.summarize({ ...loan, value: { low: hero(v.comps_low), likely: hero(v.comps_likely), high: hero(v.comps_high) } });
+    compsOnly = { s: cs, d: COLLATERAL.describe(cs, { money }) };
+  }
+  const { data, summary } = MCP.shapeCollateral({ s, d: COLLATERAL.describe(s, { money }), compsOnly, address: got.address });
+  return MCP.finishToolResult({ ...data, ...envelope }, { summary });
+}
+
+// --- list_reports ------------------------------------------------------------------
+
+async function mcpListReports(ctx) {
+  const a = ctx.args;
+  const user = ctx.who.user;
+  const want = a.source || "all";
+  const q = String(a.query || "").trim().toLowerCase();
+  const limit = a.limit || 20;
+  const items = [];
+  const unavailable = [];
+  const item = (kind, source, id, fields) => ({
+    ref: MCP.refOf(kind, id), source, ...fields, open_url: MCP.openUrlFor(SITE_URL, kind, id),
+  });
+  const metaOf = (payload) => (payload && payload.meta && typeof payload.meta === "object" ? payload.meta : {});
+  // Each source on its own: one that cannot be read is named, never an error.
+  const take = async (source, read) => {
+    if (want !== "all" && want !== source) return;
+    try {
+      items.push(...await read());
+    } catch (err) {
+      console.error(`Connector list_reports (${source}) failed:`, err.message);
+      unavailable.push(source);
+    }
+  };
+  await Promise.all([
+    take("recent", async () => (await listRecents(user.id)).map((r) => item("recent", "recent", r.id, {
+      address: r.address || "", property_type: r.property_type || "", date: r.updated_at || r.created_at || null,
+    }))),
+    take("properties", async () => (await listPortfolio(user.id)).map((r) => item("property", "properties", r.id, {
+      address: r.address || "", property_type: r.property_type || "", date: r.updated_at || r.created_at || null,
+    }))),
+    take("shared_with_me", async () => (await listSharesForViewer(user))
+      .filter((v) => v && v.shared_reports && !v.shared_reports.revoked_at)
+      .map((v) => {
+        const m = metaOf(v.shared_reports.payload);
+        return item("share", "shared_with_me", v.share_id, {
+          address: String(m.address || ""), property_type: String(m.type || ""), date: v.invited_at || v.shared_reports.created_at || null,
+        });
+      })),
+    take("my_shares", async () => (await listSharesForOwner(user.id))
+      .filter((s) => s && !s.revoked_at)
+      .map((s) => {
+        const m = metaOf(s.payload);
+        return item("share", "my_shares", s.id, {
+          address: String(m.address || ""), property_type: String(m.type || ""), date: s.created_at || null,
+          visibility: s.visibility === "public" ? "public" : s.visibility === "org" ? "firm" : "invited",
+        });
+      })),
+    take("bulk", async () => (await listBulkJobs(user.id)).map((j) => item("bulk", "bulk", j.id, {
+      address: "", label: j.label || null, property_type: j.property_type || "", status: j.status || "",
+      total: Number(j.total) || 0, date: j.created_at || null,
+    }))),
+  ]);
+  const matched = items
+    .filter((it) => !q || String(it.address || "").toLowerCase().includes(q) || String(it.label || "").toLowerCase().includes(q))
+    .sort((x, y) => String(y.date || "").localeCompare(String(x.date || "")));
+  const shown = matched.slice(0, limit);
+  const lines = [`${shown.length} of ${matched.length} item${matched.length === 1 ? "" : "s"}`
+    + (q ? " matching that text" : "") + ". Open one with get_report and its ref."];
+  if (unavailable.length) lines.push(`Could not read: ${unavailable.join(", ")}. Try again in a minute.`);
+  return MCP.finishToolResult({ items: shown, unavailable, report_id: null, as_of: Date.now() }, { summary: lines.join("\n") });
+}
+
+// --- list_my_comps -----------------------------------------------------------------
+//
+// The member's OWN book only: broker_comps by user_id (ownCompsQuery), never
+// org_comps, so a colleague's shared deal is not listed (rule 3; plan §8). The
+// tool exists for a grant only with the private_comps scope (mcpVisibility).
+async function mcpListMyComps(ctx) {
+  const a = ctx.args;
+  const uid = ctx.who.user.id;
+  let market = "";
+  if (a.market) {
+    market = canonicalMarket(a.market);
+    if (!market) return MCP.toolError("Give the market as 'City, ST', for example 'Boise, ID'.");
+  }
+  ctx.log = { prop_type: a.property_type || "" };
+  const rows = await sbRequest("GET", ownCompsQuery(uid, { market, type: a.property_type || "", limit: VAULT_READ_MAX }));
+  const all = Array.isArray(rows) ? rows : [];
+  const tx = a.transaction || "any";
+  // deal_date is a yyyy-mm-dd, so the window compares as text; an undated
+  // comp is outside every window, the report blend's rule.
+  const cutoff = a.months ? new Date(Date.now() - a.months * 31 * 24 * 3600 * 1000).toISOString().slice(0, 10) : "";
+  const kept = all.filter((c) => {
+    const lease = String((c && c.transaction) || "").toLowerCase().startsWith("lease");
+    if ((tx === "sale" && lease) || (tx === "lease" && !lease)) return false;
+    return !cutoff || Boolean(c.deal_date && String(c.deal_date) >= cutoff);
+  });
+  const page = kept.slice(0, a.limit || 50);
+  // The vault page's own read shape (vaultReadPayload), then mcp.js's
+  // allowlist: no notes, no plumbing.
+  const applied = (await attachPropertyCoords(uid, page, { backfill: false })).map((c) => BFACTS.applyFacts(c, c && c.facts));
+  const comps = VAULTAPI.toApiComps(applied).map(MCP.pickCompFields);
+  const lines = [`${comps.length} of ${kept.length} of the member's own comp${kept.length === 1 ? "" : "s"}${market ? ` in ${market}` : ""}, newest first.`];
+  if (all.length >= VAULT_READ_MAX) lines.push(`Only the newest ${VAULT_READ_MAX} were read; narrow by market or type to see the rest.`);
+  return MCP.finishToolResult({ comps, total: kept.length, market: market || null, report_id: null, as_of: Date.now() }, { summary: lines.join("\n") });
+}
+
+// --- bulk_value --------------------------------------------------------------------
+//
+// startBulkJob, the /bulk route's own start: one live run per member,
+// BULK_DAILY_ADDRESSES, the 50-address cap. Its rows are billed by the bulk
+// worker and counted by that ceiling, not by MCP_DAILY_SEARCHES.
+async function mcpBulkValue(ctx) {
+  const { who, ent, args: a } = ctx;
+  ctx.log = { prop_type: a.property_type };
+  if (!ent.canBulkValue) return MCP.toolError("Valuing a list of addresses is part of Pro. Nothing was started.");
+  if (rateLimited("mcpbulk:" + who.user.id, 5, 10 * 60 * 1000)) {
+    return MCP.toolError("Several bulk runs were started just now. Wait a few minutes, then try again. Nothing was started.");
+  }
+  let usedBefore = null;
+  try { usedBefore = await bulkAddressesUsedToday(who.user.id, BULK_DAILY_ADDRESSES); } catch (_) { usedBefore = null; }
+  const started = await startBulkJob(who.user, ent, {
+    // One address per line, whatever commas it holds (bulk.js's rule).
+    text: a.addresses.map((x) => String(x).replace(/[\r\n]+/g, " ").trim()).join("\n"),
+    type: a.property_type,
+    months: a.lookback_months != null ? a.lookback_months : MCP.DEFAULT_LOOKBACK[a.property_type],
+    note: a.market_note || "", label: a.label || "", txFocus: a.transaction_focus || "both",
+  });
+  const b = started.body || {};
+  const refused = (Array.isArray(b.skipped) ? b.skipped : []).map((s) => ({
+    line: Number(s.line) || null, address: String(s.address || "").slice(0, 200), reason: String(s.reason || ""),
+  }));
+  if (started.status !== 200) {
+    return MCP.toolError(b.error || "That run could not be started.", {
+      refused, left_today: Number.isFinite(b.left_today) ? b.left_today : null,
+      ref: b.job ? MCP.refOf("bulk", b.job.id) : null,
+    });
+  }
+  const total = Number(b.job.total) || 0;
+  const minutes = Math.max(1, Math.ceil(Math.ceil(total / BULK_CONCURRENCY) * (await typicalSearchMs()) / 60000));
+  const summary = `Started a bulk run of ${total} address${total === 1 ? "" : "es"} (${b.job.property_type})`
+    + (refused.length ? `; ${refused.length} line${refused.length === 1 ? " was" : "s were"} not an address and left out` : "")
+    + `. It takes about ${minutes} minute${minutes === 1 ? "" : "s"}. Follow it with get_report and ref bulk:${b.job.id}.`;
+  return MCP.finishToolResult({
+    total, refused, estimated_minutes: minutes,
+    left_today: usedBefore == null ? null : Math.max(0, BULK_DAILY_ADDRESSES - usedBefore - total),
+    report_id: null, as_of: Date.now(),
+    ref: MCP.refOf("bulk", b.job.id), open_url: MCP.openUrlFor(SITE_URL, "bulk", b.job.id),
+  }, { summary });
+}
+
+const MCP_TOOL_HANDLERS = {
+  run_comp_report: mcpRunCompReport,
+  get_report: mcpGetReport,
+  list_reports: mcpListReports,
+  list_my_comps: mcpListMyComps,
+  collateral_check: mcpCollateralCheck,
+  bulk_value: mcpBulkValue,
+};
+
 // Every request runs inside its own analytics context, so logEvent can say
 // whose visit an event belongs to without 35 call sites passing `req` (see
 // REQUEST_CONTEXT above for why that is the safer shape, not merely the
@@ -23610,6 +25376,12 @@ const server = http.createServer((req, res) =>
   // Must run INSIDE the store, and before any route registers a body
   // listener — see bindRequestListeners for why a plain run() is not enough.
   bindRequestListeners(req);
+  // The Claude connector (2026-12-03): discovery, OAuth and /mcp. After the
+  // headers, the drain count and routeWarm, so every answer here carries the
+  // first, a deploy waits for it, and a consent POST drops the member's
+  // prerendered tabs like any other write. MCP off: these paths fall through
+  // to today's 404.
+  if (MCP_ON && isMcpPath(req.url.split("?")[0])) return handleMcpRoutes(req, res);
   // --- API endpoint ---
   if (req.method === "POST" && req.url === "/api/comps") {
     let body = "";
@@ -23678,66 +25450,11 @@ const server = http.createServer((req, res) =>
             error: `Server is missing the ${PROVIDER.apiKeyEnv} environment variable.`,
           });
         }
-        // Validated/clamped so arbitrary client values can't reshape the prompt.
-        // The ceiling is also the entitlement's: free tops out at 12 months,
-        // Pro gets the full 120. Clamped rather than rejected so an over-long
-        // ask still returns a report — and because the clamp feeds the cache
-        // key, a free 24-month ask and a free 12-month ask share one entry.
-        const monthsOk = ENT.clampLookback(months, internal ? null : ent);
-        // Default 12 (was 8): more comps = steadier percentiles in the value
-        // hero. The anti-padding prompt rule keeps thin markets honest — the
-        // model returns fewer rather than inventing. Explorer/seed searches
-        // stay pinned at 8 (see /api/explore-market + gen-market-seed.js,
-        // which must stay in lockstep with each other, not with this default).
-        const maxCompsOk = [4, 6, 8, 10, 12].includes(Number(maxComps)) ? Number(maxComps) : 12;
-        const txFocusOk = ["both", "sales", "leases"].includes(String(txFocus)) ? String(txFocus) : "both";
-        const sizeNum = Math.round(Number(subjectSizeSqft));
-        const sizeOk = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.min(20_000_000, sizeNum) : null;
-        const addressOk = String(address).trim();
-        const typeOk = String(type);
-        const noteOk = note ? String(note).trim() : "";
-        const detailsOk = sanitizeSubjectDetails(typeOk, subjectDetails);
-
-        // Gating happens at SERIALIZATION, never at generation: the cache, the
-        // corpus harvest, and the market-snapshot publisher all keep seeing
-        // whole reports, so one cached search serves free and Pro visitors
-        // alike and the corpus never starves on free traffic.
-        // The broker's own vault comps for this market + type, read once,
-        // outside the gate closure because the closure is synchronous and this
-        // is a database call. [] for everyone who is not a broker with rows
-        // here, which is almost every request — and an empty list makes the
-        // blend below return the very same report object, so a non-broker's
-        // response is byte-identical to what it was before this feature.
-        const vaultRows = internal
-          ? []
-          : await vaultCompsForReport(await getSessionUser(req), ent, {
-              market: marketOf(addressOk), type: typeOk, months: monthsOk,
-            });
-        // A colleague's comps, opted in to the firm (migration 032). Read
-        // alongside the broker's own and blended in the same place, because
-        // they are the same KIND of row — private, full weight, never public —
-        // and splitting them across two seams would be two chances to blend
-        // one of them upstream of the cache.
-        const firmCompRows = internal
-          ? []
-          : await orgCompsForReport(ent, await getSessionUser(req), {
-              market: marketOf(addressOk), type: typeOk, months: monthsOk,
-            });
-        // Filled after the guest gate so a blocked anonymous visitor does not
-        // pay for a type-wide corpus read. The closure below captures this
-        // binding; cache-hit and billed exits both run after it is assigned.
-        let corpusRadiusRows = [];
-
-        // One serialization funnel, shared with the bulk worker (see
-        // finishReportForViewer). The arrow is evaluated per call, so both
-        // bindings below are read at EXIT time: corpusRadiusRows is filled
-        // after the guest gate, and `searched` carries the call's real spend,
-        // which only exists once the search has run.
-        const gate = (rep) => finishReportForViewer(rep, {
-          ent, internal, addressOk, typeOk, noteOk, monthsOk, sizeOk, txFocusOk, detailsOk,
-          corpusRadiusRows, vaultRows, firmCompRows,
-          callStats: searched ? searched.callStats : null,
-        });
+        // Validated/clamped so arbitrary client values can't reshape the
+        // prompt; the report itself is runCompReport's (2026-12-03), shared
+        // with the Claude connector.
+        const input = normalizeReportInput(
+          { address, type, note, months, maxComps, txFocus, subjectSizeSqft, subjectDetails }, ent, internal);
 
         // The gate's principle applied to live progress: a limited visitor
         // never receives more identified comps than the report itself will
@@ -23764,9 +25481,12 @@ const server = http.createServer((req, res) =>
         // consumed only when a report is actually served, so a failed search
         // never burns the free one. The client keys off `signin_required`,
         // never the status code.
+        // It comes before runCompReport's private reads and its report_limit,
+        // which a blocked visitor (always anonymous) would answer with [] and
+        // "unlimited" anyway.
         const guestGate = internal ? null : await guestGateFor(req);
         if (guestGate && guestGate.blocked) {
-          logEvent("signup_gate", { prop_type: typeOk, market: marketOf(addressOk) });
+          logEvent("signup_gate", { prop_type: input.type, market: marketOf(input.address) });
           if (!guestGate.cookieSpent) setGuestCookie(res, req);
           return sendJson(res, 403, {
             error: guestGateMessage("keep searching"),
@@ -23778,55 +25498,17 @@ const server = http.createServer((req, res) =>
         const consumeGuestSearch = (headersOpen) =>
           consumeGuestSearchFor(guestGate, req, res, headersOpen);
 
-        // The free report allowance (2026-09-25): three reports a month on the
-        // free plan. Checked here, beside the guest gate and for its reasons —
-        // before anything is billed, and plain JSON with a real status so the
-        // client can open the pricing window rather than an error card. A
-        // re-run of a report already counted this month passes (reportCounted),
-        // and nothing is SPENT until a report is actually served (below).
-        if (!internal && !ENT.canRunReport(ent)) {
-          logEvent("report_limit", { prop_type: typeOk, market: marketOf(addressOk) });
-          const next = new Date(Date.now());
-          const resets = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 1));
-          const resetsOn = resets.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
-          return sendJson(res, 403, {
-            error: `You've run your ${FREE_REPORTS_CAP} free reports this month. Pro runs unlimited reports; your free ones start again on ${resetsOn}.`,
-            code: "report_limit",
-            upgrade: true,
-            resetsOn: resets.toISOString(),
-          });
-        }
-        const reportKey = reportIdFor({ address, type });
-
-        if (!internal && CORPUS_RADIUS) {
-          corpusRadiusRows = await corpusRowsForType(typeOk, 2000);
-        }
-
-        // One search pipeline, shared with the bulk worker: cache, derivable
-        // window, daily cap, size memo, corpus retrieval, the billed call and
-        // every side effect that must see the WHOLE report. See runCompSearch.
-        let searched;
-        // Start the pace's one read now, unawaited (it never rejects), so it
-        // is in hand by the time the stream opens. See searchPaceNow.
-        if (wantsStream) seedSearchPace();
+        // The report: the viewer's private rows, the free allowance (a 403
+        // report_limit, plain JSON with a real status so the client can open
+        // the pricing window rather than an error card), the search, the
+        // serialization and the allowance spent. See runCompReport. The user
+        // is read once here, where the route read it for the vault, the firm
+        // and the allowance before; an internal caller has none.
+        const user = internal ? null : await getSessionUser(req);
+        let served;
         try {
-          searched = await runCompSearch({
-            address: addressOk, type: typeOk, note: noteOk, months: monthsOk,
-            maxComps: maxCompsOk, txFocus: txFocusOk, subjectSizeSqft: sizeOk,
-            subjectDetails: detailsOk, skipCache, plan: ent.plan,
-            experiment: experimentOk,
-            // The rows read above the gate closure — the search budget and the
-            // serialization blend see the SAME list, so the report the floored
-            // budget produces always carries the comps that justified it.
-            vaultRows,
-            // The cap is a scraper backstop, not a product limit: a paying
-            // subscriber must never be told the site is out of searches for
-            // the day, and neither must an internal caller.
-            // A Pro TRIAL is not exempt (2026-09-25): an account costs nothing
-            // to create, so a rotating-address scraper could otherwise sign up
-            // for a trial per burst and walk straight past the one backstop
-            // this cap exists to be.
-            countsDailyCap: (!ent.pro || ent.trial === true) && !internal,
+          ({ served } = await runCompReport({
+            user, ent, internal, input, skipCache, experiment: experimentOk,
             // The stream opens HERE and nowhere earlier. Everything the
             // pipeline answers before this point — the cache hit that matters
             // most, at 43ms — is plain JSON with a real status code, and the
@@ -23848,8 +25530,16 @@ const server = http.createServer((req, res) =>
             onProgress: wantsStream
               ? (evt) => { if (sse) sse.send("progress", guardComp(evt)); }
               : null,
-          });
+          }));
         } catch (err) {
+          if (err && err.code === "report_limit") {
+            return sendJson(res, 403, {
+              error: err.message,
+              code: "report_limit",
+              upgrade: true,
+              resetsOn: err.resetsOn,
+            });
+          }
           if (err && err.code === "daily_cap") {
             return sendJson(res, 429, {
               error: "This site has reached its daily search limit. Please try again after midnight UTC.",
@@ -23865,22 +25555,12 @@ const server = http.createServer((req, res) =>
         // of it meant an anonymous visitor got no report AND lost their one
         // free search - with the cn_guest cookie already set, so the retry was
         // refused with signin_required for a report they never received.
+        // runCompReport returns only once gate() has, so consuming here,
+        // after it, keeps that order.
         //
         // /api/explore-market has always had this ordering right (it consumes
         // only on a published 200); this is the same rule at the sibling exit.
-        const served = await gate(searched.report);
         consumeGuestSearch(Boolean(sse));
-        // Spend the allowance only now, with a report in hand, and only for a
-        // limited account running a report not already counted this month.
-        // reports_remaining rides on the report like exports_remaining does,
-        // so the page can say what is left without another round trip.
-        if (!internal && typeof ent.reportsRemaining === "number") {
-          const u = await getSessionUser(req);
-          let left = ent.reportsRemaining;
-          if (!ent.reportCounted && u && await recordReportRun(u.id, reportKey, Date.now())) left = Math.max(0, left - 1);
-          served.reports_remaining = left;
-          served.reports_cap = FREE_REPORTS_CAP;
-        }
         if (sse) return sse.finish("result", served);
         return sendJson(res, 200, served);
       } catch (err) {
@@ -24443,7 +26123,20 @@ const server = http.createServer((req, res) =>
       return sendJson(res, 429, { error: "Too many attempts. Please wait a few minutes and try again." });
     }
     const state = crypto.randomBytes(16).toString("hex");
-    res.setHeader("set-cookie", gstateCookie(req, state, 600));
+    // Started from the Claude connector's sign-in page: come back to it. Only
+    // with MCP on, and only a path safeResumePath accepts (our own
+    // /oauth/authorize?..., nothing else), so this is never an open redirect.
+    const resume = MCP_ON
+      ? MCPOAUTH.safeResumePath(new URLSearchParams(req.url.split("?")[1] || "").get("next") || "")
+      : "";
+    // A plain sign-in clears one left over from an abandoned connector flow,
+    // so it lands on "/" as it always has.
+    const staleResume = !resume && parseCookies(req)[OAUTH_RESUME_COOKIE] !== undefined;
+    res.setHeader("set-cookie", resume
+      ? [gstateCookie(req, state, 600), oauthResumeCookie(req, resume, 600)]
+      : staleResume
+        ? [gstateCookie(req, state, 600), oauthResumeCookie(req, "", 0)]
+        : gstateCookie(req, state, 600));
     res.writeHead(302, {
       location: GAUTH.authUrl({ clientId: GOOGLE_OAUTH_CLIENT_ID, redirectUri: oauthRedirectUri(req), state }),
       "cache-control": "no-store",
@@ -24458,8 +26151,13 @@ const server = http.createServer((req, res) =>
     }
     // The one-shot nonce is cleared on every exit, success included.
     const clearState = gstateCookie(req, "", 0);
+    // So is the connector's resume path, when this visit carried one
+    // (2026-12-03). Read once here, and re-checked: a cookie is the browser's.
+    const resumeRaw = parseCookies(req)[OAUTH_RESUME_COOKIE];
+    const resumeTo = MCP_ON ? MCPOAUTH.safeResumePath(resumeRaw || "") : "";
+    const clears = resumeRaw === undefined ? [clearState] : [clearState, oauthResumeCookie(req, "", 0)];
     const fail = () => {
-      res.setHeader("set-cookie", clearState);
+      res.setHeader("set-cookie", clears.length === 1 ? clearState : clears);
       res.writeHead(302, { location: "/?auth=signin&gerr=1", "cache-control": "no-store" });
       res.end();
     };
@@ -24542,8 +26240,9 @@ const server = http.createServer((req, res) =>
       const token = await createSession(user.id);
       // Two cookies in one response — setSessionCookie would REPLACE the
       // state clear, so the two strings ride together as an array.
-      res.setHeader("set-cookie", [clearState, sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000))]);
-      res.writeHead(302, { location: "/", "cache-control": "no-store" });
+      res.setHeader("set-cookie", [...clears, sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000))]);
+      // Back to the connector's consent page when the sign-in started there.
+      res.writeHead(302, { location: resumeTo || "/", "cache-control": "no-store" });
       res.end();
     })().catch((err) => {
       console.error("Google callback failed:", err);
@@ -24692,6 +26391,67 @@ const server = http.createServer((req, res) =>
         console.error("Digest preference save failed:", err.message);
         return sendJson(res, 503, { error: "Couldn't save that preference. Please try again in a minute." });
       }
+    });
+    return;
+  }
+
+  // --- Connected apps (2026-12-03; migration 068) ---------------------------
+  // The Claude connections this account has allowed, and Disconnect. Every
+  // read and write is scoped by the session's own user_id, and an id that is
+  // not theirs matches nothing (no existence oracle). Served whether or not
+  // MCP is on, so rolling the connector back never strands a consent its
+  // member cannot withdraw. DB only (rule 4): no database, or 068 not run,
+  // answers 503 `not_ready`.
+  if (req.url.split("?")[0] === "/api/account/connections" && (req.method === "GET" || req.method === "DELETE")) {
+    (async () => {
+      const user = await requireUser(req, res);
+      if (!user) return;
+      if (!DB_CONFIGURED) {
+        return sendJson(res, 503, { error: "Connected apps aren't available right now.", code: "not_ready" });
+      }
+      const uid = encodeURIComponent(user.id);
+      if (req.method === "GET") {
+        const live = encodeURIComponent(new Date().toISOString());
+        const grants = await sbRequest("GET",
+          `mcp_grants?user_id=eq.${uid}&revoked_at=is.null&expires_at=gt.${live}` +
+          `&select=id,client_id,scope,created_at,last_used_at,expires_at&order=created_at.desc&limit=50`) || [];
+        const ids = [...new Set(grants.map((g) => g.client_id).filter(Boolean))];
+        const clients = ids.length
+          ? await sbRequest("GET", `mcp_clients?client_id=in.(${pgInList(ids)})&select=client_id,client_name`) || []
+          : [];
+        const nameOf = new Map(clients.map((c) => [c.client_id, c.client_name || ""]));
+        // Named fields only: a client id, a secret hash or a token never
+        // leaves here.
+        return sendJson(res, 200, {
+          connections: grants.map((g) => ({
+            id: g.id,
+            name: nameOf.get(g.client_id) || "Claude",
+            private_comps: MCPOAUTH.hasScope(g.scope, "private_comps"),
+            connected_at: g.created_at || null,
+            last_used_at: g.last_used_at || null,
+            expires_at: g.expires_at || null,
+          })),
+        });
+      }
+      const id = new URL(req.url, "http://localhost").searchParams.get("id") || "";
+      if (!isUuidish(id)) return sendJson(res, 400, { error: "Missing or malformed id." });
+      const at = new Date().toISOString();
+      const hit = await sbRequest("PATCH",
+        `mcp_grants?id=eq.${encodeURIComponent(id)}&user_id=eq.${uid}&revoked_at=is.null`,
+        { revoked_at: at }, { prefer: "return=representation" });
+      if (!hit || !hit.length) return sendJson(res, 404, { error: "That connection was not found." });
+      await sbRequest("PATCH",
+        `mcp_tokens?grant_id=eq.${encodeURIComponent(id)}&user_id=eq.${uid}&revoked_at=is.null`,
+        { revoked_at: at }, { prefer: "return=minimal" });
+      dropMcpTokenCache((e) => e.grant.id === id);
+      return sendJson(res, 200, { ok: true });
+    })().catch((err) => {
+      if (res.headersSent) return;
+      if (mcpTablesMissing(err)) {
+        return sendJson(res, 503, { error: "Connected apps aren't switched on yet.", code: "not_ready" });
+      }
+      console.error("Connected apps request failed:", err.message);
+      return sendJson(res, 503, { error: "Connected apps are unavailable right now. Nothing was changed. Please try again in a minute." });
     });
     return;
   }
@@ -27844,151 +29604,10 @@ const server = http.createServer((req, res) =>
             return sendJson(res, 429, { error: "Too many attempts. Please wait a moment." });
           }
 
-          const { text, type, months, note, label, txFocus, subject } = JSON.parse(body || "{}");
-          const typeOk = VAULT.PROPERTY_TYPES.find((t) => t === String(type));
-          if (!typeOk) {
-            return sendJson(res, 400, { error: `Pick a property type: ${VAULT.PROPERTY_TYPES.join(", ")}.` });
-          }
-          // The single form's Focus select, for the whole job (2026-09-04).
-          // Refused by name rather than defaulted: the no-fallthrough rule.
-          const txOk = BULK.normalizeTxFocus(txFocus);
-          if (!txOk) {
-            return sendJson(res, 400, { error: "Focus must be sales, leases or both." });
-          }
-          const monthsOk = ENT.clampLookback(months, ent);
-          const noteOk = String(note || "").trim().slice(0, 200);
-          const labelOk = String(label || "").trim().slice(0, 120);
-          const detailKeys = TYPE_COMP_FIELDS[typeOk].fields;
-
-          const parsed = BULK.parseAddressList(text, { max: ent.bulkMaxAddresses, detailKeys });
-          if (!parsed.rows.length) {
-            return sendJson(res, 400, {
-              error: "No usable addresses in that list.",
-              skipped: parsed.skipped, warnings: parsed.warnings,
-            });
-          }
-          // The form's per-property fields (size, asking price, NOI, cap rate,
-          // the type's details) apply to a ONE-address run only — they
-          // describe a property, and a list's rows bring their own through
-          // the upload's columns. Whitelisted twice: normalizeSubject to the
-          // type's keys, then sanitizeSubjectDetails for the enum values,
-          // exactly as /api/comps treats subjectDetails.
-          if (parsed.rows.length === 1 && subject && typeof subject === "object") {
-            const one = parsed.rows[0];
-            const s = BULK.normalizeSubject(subject, detailKeys);
-            if (s) one.subject = { ...(one.subject || {}), ...s };
-            const sz = Number(subject.sizeSqft);
-            if (sz > 0 && !one.size_sqft) one.size_sqft = Math.round(sz);
-          }
-          for (const r of parsed.rows) {
-            if (r.subject && r.subject.details) {
-              const clean = sanitizeSubjectDetails(typeOk, r.subject.details);
-              if (Object.keys(clean).length) r.subject.details = clean; else delete r.subject.details;
-              if (!Object.keys(r.subject).length) r.subject = null;
-            }
-          }
-
-          // One live job per member. Checked against the DATABASE, and a
-          // stalled one is reaped first so a deploy mid-run cannot lock
-          // somebody out of their own tool until the stall window expires.
-          const live = await reapStalledBulkJob(user.id, await activeBulkJob(user.id));
-          if (live && live.status === "running") {
-            return sendJson(res, 409, {
-              error: "A bulk run is already going. Wait for it to finish, or cancel it first.",
-              code: "job_running", job: bulkJobRow(live),
-            });
-          }
-
-          // The per-member daily ceiling. Checked BEFORE the job is created,
-          // so a refusal costs nothing and leaves nothing to clean up — and
-          // refusing the whole list rather than quietly running the part that
-          // fits, because a list silently shortened reads as a list fully
-          // valued. It says how many are left and when it resets, which is
-          // what makes it actionable rather than merely a wall.
-          //
-          // Fails OPEN on a read error: a member must not be locked out of a
-          // tool they pay for because one count query failed, and
-          // one-job-at-a-time plus the 50-address cap still bound the damage.
-          let usedToday = 0;
-          try {
-            usedToday = await bulkAddressesUsedToday(user.id, BULK_DAILY_ADDRESSES);
-          } catch (err) {
-            console.error("bulk daily count failed (allowing the run):", err.message);
-          }
-          const leftToday = Math.max(0, BULK_DAILY_ADDRESSES - usedToday);
-          if (parsed.rows.length > leftToday) {
-            return sendJson(res, 429, {
-              error: leftToday === 0
-                ? `You have valued ${BULK_DAILY_ADDRESSES} addresses today, which is the daily limit. It resets at midnight UTC.`
-                : `That list is ${parsed.rows.length} addresses and you have ${leftToday} left today (the daily limit is ${BULK_DAILY_ADDRESSES}). Trim the list, or come back after midnight UTC.`,
-              code: "daily_limit",
-              left_today: leftToday,
-              daily_limit: BULK_DAILY_ADDRESSES,
-            });
-          }
-
-          // Checked HERE, before a job exists, because callAnthropicOnce has
-          // no key guard of its own — /api/comps guards at the route and this
-          // is the second route that reaches it. Without this a keyless
-          // deployment would create a job and then fire fifty outbound
-          // requests carrying an empty key, one per address.
-          if (!providerApiKey()) {
-            return sendJson(res, 503, {
-              error: `Server is missing the ${PROVIDER.apiKeyEnv} environment variable.`,
-            });
-          }
-
-          const now = new Date().toISOString();
-          // tx_focus and subject (migration 051) are named ONLY when they
-          // carry a non-default value, so a default run still starts against
-          // a schema 051 has not reached; a run that USES them 400s at
-          // PostgREST into the 503 below until it has. Migrate first anyway.
-          const jobRows = await sbRequest("POST", "bulk_jobs", {
-            user_id: user.id, property_type: typeOk, months: monthsOk,
-            note: noteOk, label: labelOk || null,
-            ...(txOk !== "both" ? { tx_focus: txOk } : {}),
-            status: "running", total: parsed.rows.length, done_count: 0,
-            heartbeat_at: now, created_at: now,
-          }, { prefer: "return=representation" });
-          const job = jobRows && jobRows[0];
-          if (!job) return sendJson(res, 503, { error: "Could not start that run. Please try again." });
-
-          const itemRows = await sbRequest("POST", "bulk_job_items",
-            parsed.rows.map((r, i) => ({
-              job_id: job.id, user_id: user.id, position: i,
-              address: r.address, label: r.label, size_sqft: r.size_sqft,
-              ...(r.subject ? { subject: r.subject } : {}),
-              status: "queued", created_at: now,
-            })), { prefer: "return=representation" });
-          if (!Array.isArray(itemRows) || !itemRows.length) {
-            await patchBulkJob(user.id, job.id, { status: "failed", finished_at: new Date().toISOString() });
-            return sendJson(res, 503, { error: "Could not start that run. Please try again." });
-          }
-
-          // Sorted once, for both consumers: the worker needs a defined order
-          // and the page needs the rows in the order they were pasted.
-          // PostgREST returns an insert's rows in insertion order today; that
-          // is not something to depend on for a list somebody is reading.
-          const ordered = itemRows.slice().sort((a, b) => a.position - b.position);
-
-          logEvent("bulk_start", { prop_type: typeOk, source: parsed.header ? "upload" : "paste" });
-          // Fire and forget, deliberately: the run outlives this request by
-          // half an hour, so awaiting it would hold a socket open for the
-          // whole job and time out long before it finished. The member closes
-          // the tab; the rows land anyway.
-          runBulkJob(job, ordered, user, ent)
-            .catch((err) => console.error("bulk job crashed:", err.message));
-
-          const startedItems = ordered.map(bulkItemRow);
-          return sendJson(res, 200, {
-            job: bulkJobRow(job),
-            items: startedItems,
-            // So the bar opens with its estimate instead of waiting four
-            // seconds for the first poll to bring one.
-            progress: await bulkProgressFor(job, startedItems),
-            skipped: parsed.skipped, warnings: parsed.warnings,
-            duplicates: parsed.duplicates, truncated: parsed.truncated,
-          });
+          // The run itself is startBulkJob's (2026-12-03), shared with the
+          // Claude connector; every refusal below the ladder is its answer.
+          const out = await startBulkJob(user, ent, JSON.parse(body || "{}"));
+          return sendJson(res, out.status, out.body);
         } catch (err) {
           if (err instanceof SyntaxError) return sendJson(res, 400, { error: "Bad request." });
           console.error("bulk POST error:", err.message);
@@ -31084,6 +32703,10 @@ const server = http.createServer((req, res) =>
         // modal offers the button only where clicking it can succeed (the
         // Buy-button rule). Presentation only — the routes 404 on their own.
         googleAuth: GOOGLE_OAUTH_CONFIGURED,
+        // Whether the Claude connector is switched on here (2026-12-03), so
+        // Settings offers Connected apps only where there can be one.
+        // Presentation only: the routes 404 on their own when it is off.
+        mcp: MCP_ON,
         pro: {
           enabled: on,
           // Checkout and the portal both 503 unless Stripe is configured too,
@@ -31147,6 +32770,9 @@ const server = http.createServer((req, res) =>
           // response reveals a nav link and a paste box that answers 403.
           canBulkValue: ent.canBulkValue === true,
           bulkMaxAddresses: ent.bulkMaxAddresses,
+          // Connecting Claude (2026-12-03). Presentation only, like the rest:
+          // the connector re-resolves entitlements on every call.
+          canUseConnector: ent.canUseConnector === true,
           // Presentation only, like canUseVault: the POST /api/portfolio
           // route re-resolves entitlements, so editing this response
           // relabels the desk and unlocks nothing.
@@ -37445,6 +39071,16 @@ server.listen(PORT, () => {
     : (EMAIL_FROM && RESEND_API_KEY)
       ? "✉️  Email confirmation ON — reports, firm invitations and deal rooms sent to an address open once its account confirms it (needs migration 062; set EMAIL_VERIFICATION=off to reverse)."
       : "⚠  Email confirmation is ON but outbound mail is not configured (EMAIL_FROM + RESEND_API_KEY): confirm links are written to this log, and a new password account stays unconfirmed until one is opened. Google sign-ins are unaffected.");
+  // The Claude connector (2026-12-03). Loud either way, like the Pro line: it
+  // hands an outside assistant a door into members' accounts.
+  console.log(!MCP_ON
+    ? "🔌 Claude connector off (set MCP=on, after migration 068, to serve /mcp and /oauth/*)."
+    : DB_CONFIGURED
+      ? `🔌 Claude connector ON at ${MCP_RESOURCE} — OAuth at /oauth/*, discovery at /.well-known/oauth-*; needs migration 068 (routes answer 503 not_ready until it runs). Set MCP=off to reverse.`
+      : "⛔ MCP is on but Supabase is NOT configured: the connector's tokens have no file fallback, so /mcp and /oauth/* answer 503 not_ready.");
+  if (MCP_ON) {
+    console.log(`🔌 Connector tools: collateral_check ${MCP_COLLATERAL ? "ON" : "off"} (MCP_COLLATERAL); a report waits ${MCP_REPORT_WAIT_SECONDS}s before answering "running" (MCP_REPORT_WAIT_SECONDS); ${MCP_DAILY_SEARCHES} billed reports a member a day through Claude (MCP_DAILY_SEARCHES).`);
+  }
   console.log(CORPUS_RADIUS
     ? "📍 Corpus radius blend ON — saved deals within 10 miles join CRE reports, 1 mile for houses (set CORPUS_RADIUS=off to disable)."
       + (CORPUS_RADIUS_THIN

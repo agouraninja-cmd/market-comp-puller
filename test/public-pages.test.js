@@ -902,9 +902,28 @@ test("the privacy policy names every host the export feature loads code from", a
   assert.match(body, /some email apps request it when you open an email from us/);
   assert.match(body, /fonts\.googleapis\.com\/css2\?family=Inter/);
   // Each document carries its own date (2026-11-15): the policy's moved when
-  // that line was added, and the Terms, which did not change, kept theirs.
-  assert.match(body, /Effective date: November 15, 2026</);
+  // that line was added, and again for the Claude connector (2026-12-03),
+  // and the Terms, which did not change, kept theirs.
+  assert.match(body, /Effective date: December 3, 2026</);
   const terms = await (await fetch(srv.base + "/terms")).text();
   assert.match(terms, /Last updated: August 14, 2026\./);
-  assert.ok(!terms.includes("November 15, 2026"), "the Terms were restamped with the policy's date");
+  assert.ok(!terms.includes("December 3, 2026"), "the Terms were restamped with the policy's date");
+});
+
+test("the privacy policy names what the Claude connector sends and its cookie", async (t) => {
+  // The connector (2026-12-03; .claude/rules/mcp.md) is off unless MCP=on,
+  // but the policy says it whatever the switch: a promise written before the
+  // feature goes live, not after. Anthropic receives what a member asks
+  // Claude for, under the member's own terms; a colleague's comp leaves only
+  // anonymized; the loan figures are read once; and the Google sign-in's
+  // way back to the consent page is a named cookie.
+  const srv = await boot({ ACCOUNT_WALL: "on" });
+  t.after(() => srv.stop());
+  const body = await (await fetch(srv.base + "/privacy")).text();
+  assert.match(body, /<strong>Anthropic<\/strong>, the maker of Claude, also receives information if you connect Claude/);
+  assert.match(body, /under the terms of your own Claude account/);
+  assert.match(body, /Your own private comps are sent in full only if you allow it when you connect/);
+  assert.match(body, /without addresses or sale prices/);
+  assert.match(body, /We use them once to answer and do not store them\./);
+  assert.match(body, /<code>cn_oauth_resume<\/code>, a short-lived httpOnly cookie/);
 });

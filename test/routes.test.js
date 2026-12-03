@@ -2882,16 +2882,24 @@ test("every user flag entitlements reads is carried by getSessionUser", () => {
   assert.ok(reads.length >= 2,
     "expected getEntitlements to read at least pro_tester and vault_beta; found " + JSON.stringify(reads));
 
-  // The object literal getSessionUser returns.
+  // The object literal getSessionUser returns. Since 2026-12-03 it is built by
+  // narrowSessionUser (the connector's token sign-in narrows through it too),
+  // which sits in the same span, so the flags are checked in THAT function
+  // and getSessionUser is checked to call it.
   const start = src.indexOf("async function getSessionUser");
   assert.ok(start >= 0, "getSessionUser should still exist");
   const end = src.indexOf("// Route guard: replies 401 itself", start);
   assert.ok(end > start, "could not bound getSessionUser");
-  const body = src.slice(start, end);
+  const span = src.slice(start, end);
+  const narrowAt = span.indexOf("function narrowSessionUser(user)");
+  assert.ok(narrowAt > 0, "narrowSessionUser should sit between getSessionUser and the route guard");
+  assert.match(span.slice(0, narrowAt), /return narrowSessionUser\(user\);/,
+    "getSessionUser must return the narrowed user, never the whole row");
+  const body = span.slice(narrowAt);
 
   for (const flag of new Set(reads)) {
     assert.match(body, new RegExp("\\b" + flag + ":"),
-      `getEntitlements reads user.${flag}, but getSessionUser does not carry it — ` +
+      `getEntitlements reads user.${flag}, but narrowSessionUser does not carry it — ` +
       "the flag would read as undefined and the feature would be silently inert");
   }
 });
@@ -4046,16 +4054,47 @@ test("the comps route serializes the report before it spends the free search", (
   // Walk back to the exits that precede that catch.
   const from = src.lastIndexOf("consumeGuestSearch(Boolean(sse))", start);
   assert.ok(from > 0, "the comps route should still consume the guest allowance");
-  const gateCall = src.lastIndexOf("await gate(searched.report)", start);
+  // Since 2026-12-03 the report is built and serialized by runCompReport,
+  // which the route awaits; gate() is awaited inside it before it returns.
+  const coreCall = src.lastIndexOf("await runCompReport(", start);
+  assert.ok(coreCall > 0, "the route should still build its report through runCompReport");
+  assert.ok(coreCall < from,
+    "runCompReport (and the gate() inside it) must be awaited BEFORE consumeGuestSearch — " +
+    "otherwise a throw in serialization returns 502 with the visitor's one free search already spent");
+  const coreStart = src.indexOf("async function runCompReport(");
+  const coreEnd = src.indexOf("\n}\n", coreStart);
+  assert.ok(coreStart > 0 && coreEnd > coreStart, "runCompReport should still exist");
+  const core = src.slice(coreStart, coreEnd);
+  const gateCall = core.indexOf("const served = await gate(searched.report)");
   assert.ok(gateCall > 0, "the report should still be serialized through gate()");
-  assert.ok(gateCall < from,
-    "gate() must be awaited BEFORE consumeGuestSearch — otherwise a throw in " +
-    "serialization returns 502 with the visitor's one free search already spent");
+  assert.ok(gateCall < core.indexOf("return { served, searched, reportKey }"),
+    "runCompReport must return the SERIALIZED report");
 
   // And the serialized value is reused at both exits rather than gate() being
   // called again per exit, which would re-run the blend and could throw after
   // the allowance was already consumed.
   const tail = src.slice(from, start);
-  assert.equal((tail.match(/await gate\(/g) || []).length, 0,
-    "neither exit should call gate() again after the allowance is spent");
+  assert.equal((tail.match(/await gate\(|runCompReport\(/g) || []).length, 0,
+    "neither exit should serialize again after the allowance is spent");
+});
+
+test("the comps route asks the guest gate before the free report allowance", () => {
+  // The guest gate's 403 (signin_required) must still come before
+  // runCompReport's report_limit 403, as it did when both sat in the route
+  // (moved 2026-12-03): a blocked visitor is asked to sign in, never told
+  // about a monthly allowance they do not have.
+  const src = serverSource();
+  const route = src.indexOf('req.url === "/api/comps"');
+  const end = src.indexOf('console.error("Error handling /api/comps:"', route);
+  assert.ok(route > 0 && end > route, "the /api/comps route should still exist");
+  const body = src.slice(route, end);
+  const guest = body.indexOf("await guestGateFor(req)");
+  const core = body.indexOf("await runCompReport(");
+  assert.ok(guest > 0 && core > 0, "the route should still hold both");
+  assert.ok(guest < core, "the guest gate must be asked before the report core runs");
+  assert.doesNotMatch(body, /ENT\.canRunReport\(/, "the allowance is checked in the core, once");
+  const coreSrc = src.slice(src.indexOf("async function runCompReport("));
+  const limit = coreSrc.indexOf("!ENT.canRunReport(ent)");
+  assert.ok(limit > 0 && limit < coreSrc.indexOf("await runCompSearch("),
+    "the core refuses an exhausted allowance before anything is searched");
 });

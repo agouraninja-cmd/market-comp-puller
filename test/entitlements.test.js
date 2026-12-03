@@ -1129,6 +1129,52 @@ test("a single-report unlock does not reach bulk valuation", () => {
   assert.equal(ent.canBulkValue, false);
 });
 
+// --- The Claude connector (2026-12-03) --------------------------------------
+//
+// Every report Claude runs through the connector is a billed search, so the
+// flag mirrors bulk valuation's: Pro and the doors that are Pro, never a dark
+// deployment, the free plan, a vault-only grant or a one-report unlock.
+
+test("the Claude connector is Pro's, in every branch that grants Pro", () => {
+  const cases = [
+    ["a subscriber", ent({ user: USER, subscription: activeSub() })],
+    ["an admin", ent({ user: USER, admin: true })],
+    ["a tester", ent({ user: USER, tester: true })],
+    ["a trial", ent({ user: USER, trialUntil: NOW + DAY })],
+    // A firm seat: getEntitlements hands the firm's org_subscriptions row to
+    // computeEntitlements as an ordinary subscription, with no trial.
+    ["a firm seat", ent({ user: USER, subscription: activeSub({ plan: "firm_monthly" }) })],
+    ["a cancelling subscriber", ent({ user: USER, subscription: activeSub({ cancel_at_period_end: true }) })],
+    ["inside the grace window", ent({ user: USER, subscription: activeSub({ status: "past_due", grace_until: iso(NOW + 3 * DAY) }) })],
+  ];
+  for (const [label, e] of cases) {
+    assert.equal(e.pro, true, label);
+    assert.equal(e.canUseConnector, true, label);
+  }
+});
+
+test("no Claude connector for a dark deployment, the free plan, a vault-only grant or a one-report unlock", () => {
+  const cases = [
+    ["PRO_ENABLED off, signed in", computeEntitlements({ user: USER, now: NOW, enabled: false })],
+    ["PRO_ENABLED off, anonymous", computeEntitlements({ now: NOW, enabled: false })],
+    // Admin and tester cannot switch a dark deployment on, and nor can this.
+    ["PRO_ENABLED off, admin", computeEntitlements({ user: USER, admin: true, now: NOW, enabled: false })],
+    ["PRO_ENABLED off, tester", computeEntitlements({ user: USER, tester: true, now: NOW, enabled: false })],
+    ["anonymous", ent({})],
+    ["free", ent({ user: USER })],
+    ["a trial that has ended", ent({ user: USER, trialUntil: NOW - 1 })],
+    ["lapsed", ent({ user: USER, subscription: activeSub({ status: "cancelled", current_period_end: iso(NOW - 30 * DAY) }) })],
+    ["a one-report unlock", ent({ user: USER, reportId: "r1", purchase: { report_id: "r1" } })],
+  ];
+  for (const [label, e] of cases) {
+    assert.equal(e.canUseConnector, false, label);
+  }
+  // The vault_beta grant opens the vault and nothing that searches for Pro.
+  const vaultOnly = ent({ user: USER, vaultBeta: true });
+  assert.equal(vaultOnly.canUseVault, true, "the contrast: the grant does open the vault");
+  assert.equal(vaultOnly.canUseConnector, false, "a vault-only grant");
+});
+
 // --- the free report allowance (2026-09-25) --------------------------------
 
 const { canRunReport, reportUsagePeriod, FREE_REPORTS_PER_MONTH } = require("../entitlements");

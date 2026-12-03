@@ -272,6 +272,85 @@ test("a market-note radius reaches the weighting", () => {
   assert.ok(withNote > without, "the note widens the free pass — bulk must pass it through");
 });
 
+// The confidence grade (2026-12-03). VALUATION.confidenceGrade has the rule;
+// a row carries the grade the report page's hero draws for the same comps,
+// and none wherever the hero draws none: a figure led by the building's own
+// sale (rule 17), a rent, a cap rate, and every type it was not measured on.
+const GRADE_OPTS = (rep, propertyType) => ({
+  subjectSF: Number(rep.subject_size_sqft), asOf: ASOF, trendPct: rep.annual_price_trend_pct,
+  subjectYear: VALUATION.yearOf(rep.subject_year_built), propertyType,
+  radiusMiles: VALUATION.parseRadiusMiles(""), subjectPsf: 0, subjectConstruction: "",
+});
+const salesOf = (rep) => rep.comps.filter((c) => !/^lease/i.test(c.transaction || ""));
+
+test("a row's confidence grade is valuation.js's for its sale comps, weighed as the value was", () => {
+  for (const propertyType of ["Industrial", "Office", "Retail"]) {
+    const got = BULK.valueFromReport(REPORT, { asOf: ASOF, propertyType });
+    const want = VALUATION.confidenceGrade(salesOf(REPORT), GRADE_OPTS(REPORT, propertyType));
+    assert.ok(want && want.level, propertyType + " is graded");
+    assert.deepEqual(got.confidence, want, propertyType);
+  }
+  // A thinner, asking-led set grades lower, so the row is reading the comps
+  // and not a constant.
+  const asks = { ...REPORT, comps: REPORT.comps.map((c) => ({ ...c, date: "Active", source_type: "listing" })) };
+  const thin = BULK.valueFromReport(asks, { asOf: ASOF, propertyType: "Industrial" });
+  assert.equal(thin.confidence.level, "low");
+  assert.deepEqual(thin.confidence, VALUATION.confidenceGrade(salesOf(asks), GRADE_OPTS(asks, "Industrial")));
+});
+
+test("no grade for a rent, a cap rate, or a type the grade was not measured on", () => {
+  assert.equal(BULK.valueFromReport(REPORT, { asOf: ASOF, propertyType: "Industrial", txFocus: "leases" }).confidence, null);
+  assert.equal(BULK.valueFromReport(REPORT, { asOf: ASOF, propertyType: "Retail", netLease: true }).confidence, null);
+  for (const propertyType of ["Residential", "Multifamily", "Land", undefined]) {
+    const got = BULK.valueFromReport(REPORT, { asOf: ASOF, propertyType });
+    assert.ok(got.value_likely > 0, String(propertyType) + " is still valued");
+    assert.equal(got.confidence, null, String(propertyType));
+  }
+  // The other values of each switch do not take the grade away.
+  for (const opts of [{ txFocus: "sales" }, { txFocus: "both" }, { netLease: false }]) {
+    assert.ok(BULK.valueFromReport(REPORT, { asOf: ASOF, propertyType: "Industrial", ...opts }).confidence, JSON.stringify(opts));
+  }
+});
+
+test("no grade on a row the building's own sale is weighed into, at any weight", () => {
+  // test/bulk-own-sale.test.js's building: a vetted news report of a sale, and
+  // five public-record comps of its size that closed the same day.
+  const YEAR_MS = 365.25 * 24 * 3600 * 1000;
+  const SOLD = "2023-11-27";
+  const ADDRESS = "500 Commerce Way, Tampa, FL 33602";
+  const own = {
+    currency: "USD", subject_size_sqft: "20000", subject_size_source: "county records", annual_price_trend_pct: 5,
+    comps: [64, 72, 80, 88, 96].map((psf, i) => ({
+      address: `${i + 1}0 Dock Rd, Tampa, FL`, transaction: "Sale", date: SOLD,
+      size_sqft: "20000", price_or_rate: "$" + psf * 20000, source_type: "public_record",
+    })),
+    subject_last_sale: {
+      date: SOLD, price: "$2,000,000", source_type: "news",
+      source_url: "https://www.bizjournals.com/tampabay/news/2023/11/28/500-commerce-way-sells.html",
+      address: ADDRESS, size_sqft: "20000", basis: "arms_length", settled: 1,
+    },
+  };
+  const opts = (years, more) => ({
+    asOf: Date.parse(SOLD) + years * YEAR_MS, propertyType: "Industrial", address: ADDRESS, txFocus: "both", ...more,
+  });
+  // Leading (nine tenths) and only helping (under a half): no grade either way.
+  const leads = BULK.valueFromReport(own, opts(1));
+  assert.equal(leads.own_sale.anchored, true);
+  assert.equal(leads.own_sale.weight, 0.9);
+  assert.equal(leads.confidence, null);
+  const helps = BULK.valueFromReport(own, opts(2.5));
+  assert.equal(helps.own_sale.anchored, true);
+  assert.ok(helps.own_sale.weight > 0 && helps.own_sale.weight < 0.5, "weight " + helps.own_sale.weight);
+  assert.equal(helps.confidence, null);
+  // Switched off, the row is the comps' figure again, and so is its grade.
+  const off = BULK.valueFromReport(own, opts(1, { ownSaleOff: true }));
+  const alone = { ...own };
+  delete alone.subject_last_sale;
+  assert.equal(off.own_sale.anchored, false);
+  assert.ok(off.confidence && off.confidence.level);
+  assert.deepEqual(off.confidence, BULK.valueFromReport(alone, opts(1)).confidence);
+});
+
 // ---------------------------------------------------------------------------
 // The portfolio view
 // ---------------------------------------------------------------------------

@@ -459,5 +459,42 @@ paths:
     skips nothing silently. On 2026-11-27 four passes in ninety minutes
     tripped the provider's spend-rate limit and every search on the site
     failed for three minutes (search-pipeline.md, `PARALLEL_SEARCH`).
+  - **Measured again on 2026-12-03, against the code of thirty days before**
+    (the owner, before a lender meeting: "tell me the accuracy improvement
+    compared to 30 days ago"). Every figure here is COMPS ONLY. The same
+    saved reports were replayed through three checkouts' math: `ea29deb`
+    (the last main of 2026-11-03, with comp-fit's set-asides put back, since
+    comp fit did not exist then), main that night, and the commercial
+    "middle of the comps" Likely (report-and-valuation.md, flow 3l). What a
+    replay cannot undo is the search itself: the prompt of 2026-12-03 found
+    these comps, so this is the MATH's thirty days, not the search's.
+
+    | reports | code | median | median, 30 confirmed | capped mean | within 20% | in Low-High | bias |
+    |---|---|---|---|---|---|---|---|
+    | the cache's 45 | 2026-11-03 | 32.3% | 24.6% | 36.3% | 29% | 29% | -10.4% |
+    | | main 2026-12-03 | 33.0% | 24.1% | 36.4% | 31% | 53% | -5.0% |
+    | | + middle | 32.5% | 20.3% | 34.8% | 38% | 53% | -4.4% |
+    | a fresh pass, `comparability` prompt | 2026-11-03 | 30.6% | 24.3% | 35.2% | 31% | 29% | -9.8% |
+    | | main 2026-12-03 | 27.4% | 24.7% | 37.5% | 27% | 49% | -12.4% |
+    | | + middle | 27.4% | 24.9% | 36.8% | 29% | 49% | -10.5% |
+
+    Read: the typical miss is about where it was thirty days ago; the range
+    now holds the sold price about half the time where it held it under a
+    third (the 15th-85th band, 2026-11-16); the middle of the comps was
+    closer than the median on 20 and 20 buildings and further on 11 and 9.
+    The backtest's harness with only the math swapped, over the corpus
+    export of 2026-12-03 (272 held-out sales, 73 of them Industrial, Office
+    or Retail), moves much further, because its comps are not a search's:
+    commercial median miss 30.2% (2026-11-03) -> 21.8% (main) -> 22.0%
+    (+ middle), within 10% 14% -> 23% -> 30%, in Low-High 38% -> 58%, bias
+    -5.5% -> +0.1%; houses' median 14.5% throughout. The gap between the two
+    instruments is the whole story of this section: the math is better, and
+    which comps the search finds is still most of the error.
+    **The admin dashboard's billing flag can be stale.** `/api/stats` said
+    `upstream.billing: true` (credit run out) all that evening while live
+    searches succeeded: `noteUpstreamFailure` sets it on the first billing
+    refusal and nothing clears it until the process restarts (a known gap,
+    not fixed here). A probe search, not the flag, says whether searches
+    work.
   - Tests: `test/truth-test.test.js` (the pure half; requiring the script
     runs nothing).

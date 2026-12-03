@@ -120,20 +120,25 @@
   //
   // MEASURED two ways, before shipping:
   //   - The truth test (scripts/truth-test.js), the comps-only score on the
-  //     45 sold buildings, replayed over the saved reports of three separate
-  //     searches of the set (the reports the server held in its cache on
-  //     2026-12-03, a fresh pass that night and a pass under a prompt
-  //     experiment; .claude/rules/corpus.md has the figures).
+  //     45 sold buildings, replayed over the saved reports of separate
+  //     searches of the set, median then middle:
+  //       the reports in the server's cache on 2026-12-03: capped mean miss
+  //         36.4% -> 34.8%, median on the 30 confirmed sales 24.1% -> 20.3%,
+  //         closer on 20 buildings and further on 11;
+  //       a fresh pass that night under a prompt experiment: 37.5% ->
+  //         36.8%, closer on 20 and further on 9;
+  //       (.claude/rules/corpus.md has these and any later pass).
   //   - The accuracy lab (scripts/accuracy-lab.js) on the corpus export of
-  //     2026-12-03, hold-one-out over 272 sales: -1.1 points of median miss
-  //     over all of them, the interval from resampling whole markets
-  //     straddling zero (-2.2 to +1.0), Office -1.5 and Industrial -0.3. On
-  //     194 HOUSES it moved the median the wrong way (+0.4), so houses keep
-  //     the median, which is the size and age restatements' rule as well.
+  //     2026-12-03, hold-one-out over 272 sales: putting the median back
+  //     costs 1.5 points of median miss over all of them (the interval from
+  //     resampling whole markets 0.0 to +2.4), Office +1.5 and Industrial
+  //     +0.3. On 194 HOUSES the middle moved the median the wrong way
+  //     (+0.4), so houses keep the median, which is the size and age
+  //     restatements' rule as well.
   // Tried beside it and not chosen: the trimean, the mean of the 20th-80th
   // and 10th-90th, the mean of the quartiles and the median, the weighted
-  // mean and the geometric mean. Several of them scored as well on the truth
-  // test; only this one was ahead in the lab too.
+  // mean and the geometric mean. Several of them scored as well or a little
+  // better on the truth test; only this one was ahead in the lab too.
   // Multifamily and Land are quoted per unit and per acre (a custom
   // readValue) and are left alone, as the restatements leave them.
   var LIKELY_MIDDLE_PCTS = [0.3, 0.4, 0.5, 0.6, 0.7];

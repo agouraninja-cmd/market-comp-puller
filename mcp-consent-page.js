@@ -180,7 +180,7 @@ function renderConsentPage({ email, clientName, returnHost, fields } = {}) {
     `<div class="row"><button class="btn primary" type="submit" name="decision" value="allow">Allow</button>` +
     `<button class="btn" type="submit" name="decision" value="deny">Cancel</button></div>` +
     `</form>` +
-    `<p class="muted" style="margin-top:16px">You can disconnect Claude at any time in Settings, under Connected apps.</p>` +
+    `<p class="muted" style="margin-top:16px">To disconnect later, remove CompNinja from your connectors in Claude. Resetting your CompNinja password also disconnects it.</p>` +
     `</div>`;
   return pageShell({ title: "Connect Claude", body, script: SIGNOUT_JS });
 }

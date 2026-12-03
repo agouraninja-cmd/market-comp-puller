@@ -495,9 +495,10 @@ route and the Connected apps API answer 503 `not_ready`.
   address.
 - **No Settings "Connected apps" UI yet.** The API exists
   (`/api/account/connections`) and `/api/config` carries `mcp`, but nothing
-  in index.html draws it, and the consent page already tells the member
-  they can disconnect "in Settings, under Connected apps". Build it before
-  `MCP=on`.
+  in index.html draws it. Until it does, the consent page says to disconnect
+  by removing CompNinja from Claude's connectors (which stops the calls but
+  leaves our grant to expire) or by a password reset (which revokes it).
+  Build it, and change that line, soon after `MCP=on`.
 - **No street-address check beyond `missingCity`.** The plan's
   `BULK.parseAddressList(address, {max: 1})` refusals (a range, a place, an
   aggregate) were not wired into `run_comp_report`, and there is no confirm

@@ -2439,8 +2439,9 @@ function mcpTablesMissing(err) {
 // Who is calling /mcp? { user, grant } or null. user is narrowed exactly as a
 // session's is (narrowSessionUser), so email_verified rides along and a firm
 // seat, found by address, is recognized only once it is proven (rule 16).
-// THROWS on a database error, so /mcp can answer 503 rather than a 401 that
-// would send Claude through the whole sign-in again.
+// THROWS on a database error, so /mcp answers an error (handleMcpRoutes' fail:
+// 503 for an unrun 068, 500 otherwise) rather than a 401 that would send
+// Claude through the whole sign-in again.
 async function userForBearer(req) {
   const tok = MCPOAUTH.bearerFrom(req.headers);
   // A string we never minted is refused without a read.
@@ -24158,7 +24159,7 @@ async function checkExploreCity(req, city, state) {
 //
 // Discovery (RFC 9728, RFC 8414), registration (RFC 7591), the authorization
 // code with PKCE, refresh rotation, revocation (RFC 7009), and /mcp itself
-// (Phase 3 fills in its methods). Only when MCP=on; off, every path below
+// (its tools are further down). Only when MCP=on; off, every path below
 // falls through to today's 404.
 //
 // What must stay true here:

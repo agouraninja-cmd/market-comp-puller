@@ -98,6 +98,11 @@ const TABLES = [
   ["user_contacts",       "066-contacts-and-owner-lookups.sql"],
   ["owner_lookups",       "066-contacts-and-owner-lookups.sql"],
   ["broker_bov_docs",     "067-broker-bov-docs.sql"],
+  ["mcp_clients",         "068-mcp-connector.sql"],
+  ["mcp_grants",          "068-mcp-connector.sql"],
+  ["mcp_codes",           "068-mcp-connector.sql"],
+  ["mcp_tokens",          "068-mcp-connector.sql"],
+  ["mcp_calls",           "068-mcp-connector.sql"],
 ];
 
 // Migrations that ALTER an existing table are the dangerous ones, and a

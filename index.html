@@ -1344,6 +1344,12 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
        unchanged light value. Matches the .e / .bv pattern. */
     .rd-badge.p { color: #46536A; background: #EAEEF4; }
     .rd-badge.li { color: var(--warn-text); background: var(--warn-bg); }
+    /* The hero's confidence tag (drawConfidence). Inline-block, not flex:
+       the PNG exporter captures the hero and cannot draw a flex gap. */
+    .conf-tag { display: inline-block; font-weight: 600; border-radius: var(--r-xs); padding: 1px 7px; margin-right: 2px; white-space: nowrap; }
+    .conf-tag.high { color: var(--ok-text); background: var(--ok-bg); }
+    .conf-tag.medium { color: var(--ink-body); background: var(--wash); }
+    .conf-tag.low { color: var(--warn-text); background: var(--warn-bg); }
     /* Full-bleed alt band — the background spans the whole viewport while the
        content stays in the centered column (the mockup's #F5F4EF section grounds).
        The box-shadow here is a full-bleed-background TECHNIQUE, not a drop
@@ -4857,6 +4863,11 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
           <!-- Trust line: plain paragraph, margins only — the PNG exporter can't
                render flex gap, and #ownerHero IS captured in the image export. -->
           <p id="ownerTrust" class="hidden text-xs text-ink-mute mt-4"></p>
+          <!-- Confidence grade: what kind of evidence carries the comps' figure
+               (valuation.js confidenceGrade), as a tag and one sentence.
+               Comps-led $/SF branch only; drawn by drawConfidence. Prints and
+               captures with the hero, so a plain paragraph again. -->
+          <p id="ownerConfidence" class="hidden text-xs text-ink-mute mt-2"></p>
           <!-- The member's switch for the building's own sale: "Value it on
                comps alone" while the estimate leans on that sale, "Use its own
                sale again" once it is off. The one guard for what no record
@@ -7060,7 +7071,7 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     ["ownerLow", "ownerMid", "ownerHigh"].forEach((id) => { document.getElementById(id).textContent = "-"; });
     ["ownerLowPpsf", "ownerMidPpsf", "ownerHighPpsf"].forEach((id) => { document.getElementById(id).textContent = ""; });
     document.getElementById("ownerBasis").textContent = "Valuation computes when all comps are in";
-    ["widenSearchWrap", "ownerScatter", "ownerApproaches", "ownerLastSale", "ownerAsking", "ownerYearBuilt", "ownerImproved", "ownerTrust", "ownerTrustHowWrap", "collDoor", "bovCtaWrap", "ownerSaleSwitch"].forEach((id) =>
+    ["widenSearchWrap", "ownerScatter", "ownerApproaches", "ownerLastSale", "ownerAsking", "ownerYearBuilt", "ownerImproved", "ownerTrust", "ownerConfidence", "ownerTrustHowWrap", "collDoor", "bovCtaWrap", "ownerSaleSwitch"].forEach((id) =>
       document.getElementById(id).classList.add("asm-hidden"));
     document.getElementById("ownerHero").classList.remove("hidden");
     // A repeat search must not show the previous report's prose or rows.
@@ -8006,10 +8017,18 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
   // over restated figures it needs a name of its own: "median at your size"
   // where the size restatement ran (with or without the age one), "adjusted
   // median" where only older comps were raised for age.
+  // Since 2026-12-03 an Industrial, Office or Retail Likely is not a median at
+  // all but the middle of the comps (the mean of the weighted 30th-70th
+  // percentiles, valuation.js LIKELY_MIDDLE), and `band.middle` says so: the
+  // same three names with "middle" in place of "median".
   function restatedMedianLabel(band, excel) {
-    if (!band || !band.restated) return excel ? "Comp median $/SF" : "comp median";
-    if (band.sized) return excel ? "Median $/SF at your size" : "median at your size";
-    return excel ? "Adjusted median $/SF" : "adjusted median";
+    const mid = !!(band && band.middle);
+    if (!band || !band.restated) {
+      if (mid) return excel ? "Middle of the comps $/SF" : "middle of the comps";
+      return excel ? "Comp median $/SF" : "comp median";
+    }
+    if (band.sized) return mid ? (excel ? "Middle $/SF at your size" : "middle at your size") : (excel ? "Median $/SF at your size" : "median at your size");
+    return mid ? (excel ? "Adjusted middle $/SF" : "adjusted middle") : (excel ? "Adjusted median $/SF" : "adjusted median");
   }
 
   // The legend's name for the adj mark, from the adjustments this report
@@ -8452,6 +8471,46 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     el.classList.remove("hidden");
   }
 
+  // The confidence grade's words (valuation.js confidenceGrade has the rule
+  // and the measurements behind it). A tag, then one sentence saying which
+  // evidence earned it; a Low adds what to do about it. Never a percentage:
+  // no page states an accuracy figure, and "higher" is a grade, not a promise.
+  // `null` hides the line, which is every report the grade does not cover
+  // (houses, land, multifamily, lease-only, income-led, led by its own sale).
+  const CONFIDENCE_TAGS = { high: "Higher confidence", medium: "Medium confidence", low: "Low confidence" };
+  function confidenceSentence(g) {
+    const miles = (d) => `${Math.round(d)} mile${Math.round(d) === 1 ? "" : "s"}`;
+    if (g.reason === "closings") {
+      return "Most of the weight is on closed sales from public records, broker-verified deals or the news"
+        + (g.distMed !== null ? `, a median of ${miles(g.distMed)} away.` : ".");
+    }
+    if (g.reason === "mixed") {
+      return g.closedShare >= 0.5 && g.askShare < 0.25 && g.distMed !== null
+        ? `The closed sales behind it sit a median of ${miles(g.distMed)} away, so read the range as a guide.`
+        : "Closed sales carry only part of the weight; the rest is listings or estimates, so read the range as a guide.";
+    }
+    const why = g.reason === "few" ? "Fewer than three priced sale comps back this figure."
+      : g.reason === "asking" ? "Most of the weight is on asking prices, not closed sales."
+      : g.reason === "no_closings" ? "None of these comps is a closed sale confirmed by public records, a broker or the news."
+      : g.reason === "far" ? `The comps sit a median of ${miles(g.distMed)} away.`
+      : "The evidence behind this figure is thin.";
+    return why + " Get an appraisal before relying on it.";
+  }
+  function drawConfidence(g) {
+    const el = document.getElementById("ownerConfidence");
+    if (!el) return;
+    el.textContent = "";
+    el.classList.add("hidden");
+    if (!g || !CONFIDENCE_TAGS[g.level]) return;
+    const tag = document.createElement("span");
+    tag.className = "conf-tag " + g.level;
+    tag.textContent = CONFIDENCE_TAGS[g.level];
+    tag.title = "Graded from what kind of comps carry the weight (closed sales or listings), "
+      + "how many there are and how far away. An automated estimate, never an appraisal.";
+    el.appendChild(tag);
+    el.appendChild(document.createTextNode(" " + confidenceSentence(g)));
+    el.classList.remove("hidden");
+  }
   function renderOwnerHero(parsed, meta) {
     lastValuation = null;
     currentPsfBand = null;
@@ -8548,11 +8607,13 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     // band was taken over restated figures (at the subject's size, or an older
     // comp raised toward its vintage), both compare a comp's COUNTED $/SF
     // against it instead of its displayed one (see renderCompScatter).
-    // `sized` / `aged` say which, for the words.
+    // `sized` / `aged` say which, for the words. `middle` is true when Likely
+    // is the middle of the comps rather than their median (valuation.js
+    // LIKELY_MIDDLE), so its label can say which.
     const psfBand = val
       ? { low: val.psfLow, mid: val.psfMid, high: val.psfHigh, trimmed: val.trimmed,
           restated: val.sizeRestated > 0 || val.ageRestated > 0,
-          sized: val.sizeRestated > 0, aged: val.ageRestated > 0 }
+          sized: val.sizeRestated > 0, aged: val.ageRestated > 0, middle: !!val.middle }
       : null;
     currentPsfBand = psfBand;
     // The trust line is in two halves, and the split is the point.
@@ -8689,6 +8750,7 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     const trustEl = document.getElementById("ownerTrust");
     trustEl.classList.add("hidden");
     trustEl.textContent = "";
+    drawConfidence(null);
     // Hidden by default every render: only the branches whose ledger quotes
     // the same unit the line plots call renderCompScatter to re-show it.
     document.getElementById("ownerScatter").classList.add("hidden");
@@ -9293,6 +9355,15 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
             .replace("back this range, so it shows", "back that figure, so it shows");
       }
       trustEl.classList.remove("hidden");
+      // The confidence grade, for the comps' figure only: led by its own sale,
+      // the figure starts from that sale, and a grade of the comps would be
+      // read as a grade of the headline.
+      if (!led && typeof VALUATION.confidenceGrade === "function") {
+        drawConfidence(VALUATION.confidenceGrade(saleComps.map((x) => x.comp), {
+          subjectSF: sizeR || 0, asOf: asOfOf(meta), subjectYear: subjectYearForMatch(parsed),
+          ...weightOpts(meta, parsed),
+        }));
+      }
       // Size-restated band: tick each comp where it COUNTS, with the inputs
       // valueFromComps was just handed, so the ticks and the tint are one
       // basis. Raw ticks under a restated band put the whole range off the end

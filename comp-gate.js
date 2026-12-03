@@ -31,6 +31,16 @@ const YEAR_MS = 365.25 * 24 * 3600 * 1000;
 // (broker_vault: a blended private comp, full weight — see valuation.js's
 // comment for why the key has to exist at all.)
 const TIER_WEIGHT = { verified: 1, user: 1, public_record: 1, listing: 0.85, news: 0.7, estimate: 0.5, broker_vault: 1 };
+// ⚠ valuation.js's commercial listing weight (2026-12-03): a listing counts
+// for half in an Industrial, Office or Retail report. Same body as there.
+const COMMERCIAL_LISTING_WEIGHT = 0.5;
+const COMMERCIAL_LISTING_TYPES = { Industrial: true, Office: true, Retail: true };
+function tierWeightFor(tier, propType) {
+    if (tier === "listing" && Object.prototype.hasOwnProperty.call(COMMERCIAL_LISTING_TYPES, propType)) {
+      return COMMERCIAL_LISTING_WEIGHT;
+    }
+    return TIER_WEIGHT[tier];
+  }
 
 function numericValue(str) {
   if (str == null) return NaN;
@@ -144,7 +154,7 @@ function compWeight(c, asOfMs, subjectSqft, opts) {
   if (mi >= 0 && Number.isFinite(mi) && mi > freePass) w *= Math.pow(0.5, (mi - freePass) / halfLife);
   if (propType === "Residential") w *= priceTierFactor(salePsf(c), o.subjectPsf);
   const tier = tierOf(c);
-  if (tier && TIER_WEIGHT[tier] != null) w *= TIER_WEIGHT[tier];
+  if (tier && TIER_WEIGHT[tier] != null) w *= tierWeightFor(tier, propType);
   return Math.max(0.15, w);
 }
 
@@ -269,4 +279,4 @@ function gateReport(report, ent, { asOfMs = Date.now(), subjectSqft = 0, propert
   };
 }
 
-module.exports = { gateReport, selectVisible, basisRow, compWeight, compDateMs, salePsf, numericValue, TIER_WEIGHT, distanceHalfLifeMiles };
+module.exports = { gateReport, selectVisible, basisRow, compWeight, compDateMs, salePsf, numericValue, TIER_WEIGHT, tierWeightFor, distanceHalfLifeMiles };

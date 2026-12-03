@@ -459,5 +459,96 @@ paths:
     skips nothing silently. On 2026-11-27 four passes in ninety minutes
     tripped the provider's spend-rate limit and every search on the site
     failed for three minutes (search-pipeline.md, `PARALLEL_SEARCH`).
+  - **Measured again on 2026-12-03, against the code of thirty days before**
+    (the owner, before a lender meeting: "tell me the accuracy improvement
+    compared to 30 days ago"). Every figure here is COMPS ONLY. The same
+    saved reports were replayed through three checkouts' math: `ea29deb`
+    (the last main of 2026-11-03, with comp-fit's set-asides put back, since
+    comp fit did not exist then), main that night, and the commercial
+    "middle of the comps" Likely (report-and-valuation.md, flow 3l). What a
+    replay cannot undo is the search itself: the prompt of 2026-12-03 found
+    these comps, so this is the MATH's thirty days, not the search's.
+
+    | reports | code | median | median, 30 confirmed | capped mean | within 20% | in Low-High | bias |
+    |---|---|---|---|---|---|---|---|
+    | the cache's 45 | 2026-11-03 | 32.3% | 24.6% | 36.3% | 29% | 29% | -10.4% |
+    | | main 2026-12-03 | 33.0% | 24.1% | 36.4% | 31% | 53% | -5.0% |
+    | | + middle | 32.5% | 20.3% | 34.8% | 38% | 53% | -4.4% |
+    | a fresh pass, `comparability` prompt | 2026-11-03 | 30.6% | 24.3% | 35.2% | 31% | 29% | -9.8% |
+    | | main 2026-12-03 | 27.4% | 24.7% | 37.5% | 27% | 49% | -12.4% |
+    | | + middle | 27.4% | 24.9% | 36.8% | 29% | 49% | -10.5% |
+    | a fresh control pass | 2026-11-03 | 30.6% | 24.5% | 35.6% | 31% | 44% | -0.5% |
+    | | main 2026-12-03 | 27.3% | 25.7% | 36.9% | 27% | 51% | -4.6% |
+    | | + middle | 27.3% | 24.3% | 36.1% | 31% | 51% | -2.6% |
+
+    Read: the typical miss is about where it was thirty days ago (the
+    median the same on one set and three points better on two, the capped
+    mean within a point and a half either way); the range now holds the
+    sold price about half the time where it held it a third (the 15th-85th
+    band, 2026-11-16); the middle of
+    the comps was closer than the median on 20, 20 and 23 buildings and
+    further on 11, 9 and 13, while within 10% fell by a building or two on
+    each set.
+    **The `comparability` prompt experiment did not win** and was not
+    shipped: against the control pass, the same code scoring both, it was
+    closer on 19 and further on 18, with fewer sale comps a report (4.2
+    against 4.7) and the reports leaning low (bias -10.5% against -2.6%);
+    as run, `--compare` read 17 closer and 24 further, capped mean 36.1% ->
+    37.5%. One pass of each, so a coin flip at best; it stays in
+    `PROMPT_EXPERIMENTS` for a second pass if anyone wants one, and should be
+    deleted otherwise.
+    The backtest's harness with only the math swapped, over the corpus
+    export of 2026-12-03 (272 held-out sales, 73 of them Industrial, Office
+    or Retail), moves much further, because its comps are not a search's:
+    commercial median miss 30.2% (2026-11-03) -> 21.8% (main) -> 22.0%
+    (+ middle), within 10% 14% -> 23% -> 30%, in Low-High 38% -> 58%, bias
+    -5.5% -> +0.1%; houses' median 14.5% throughout. The gap between the two
+    instruments is the whole story of this section: the math is better, and
+    which comps the search finds is still most of the error.
+    **The admin dashboard's billing flag can be stale.** `/api/stats` said
+    `upstream.billing: true` (credit run out) all that evening while live
+    searches succeeded: `noteUpstreamFailure` sets it on the first billing
+    refusal and nothing clears it until the process restarts (a known gap,
+    not fixed here). A probe search, not the flag, says whether searches
+    work.
+  - **Later the same night: what the comps are made of, a listing counted
+    at half, and the confidence grade** (the owner: "try your hardest to
+    improve the raw evaluations methetheds as much as you can without
+    relying on listings and news"; report-and-valuation.md, flow 3m). The
+    three passes' 135 reports, pooled, COMPS ONLY:
+    - **Where the comps came from.** 597 priced sale comps: 388 listings
+      (189 of them still for sale), 171 news, 23 public records or
+      broker-verified. On 58 of the 135 reports the building's true $/SF lay
+      outside every comp's. The three passes agreed with each other far
+      better than with the sale price: the search is consistent and
+      consistently off, so the error is in which comps it finds.
+    - **Tried and not kept**: dropping listings or news outright (too few
+      comps left; worse), weighting by nearness or by size match beyond
+      `compWeight`'s own, the assessed value (39 of 135 reports had one; its
+      ratio to the sale price was too noisy to use, and in California it
+      echoes the last sale), and a lease-income cross-check (lease comps too
+      rare in sale reports).
+    - **Kept: a commercial listing at 0.5** (was 0.85). Against main that
+      morning, the middle (3l) and this together:
+
+      | reports | code | median | capped mean | within 20% | missed by over 50% | bias |
+      |---|---|---|---|---|---|---|
+      | all 135 | main 2026-12-03 | 28.3% | 36.9% | 28.1% | 28.1% | -7.9% |
+      | | now | 28.2% | 35.0% | 31.9% | 23.0% | -4.0% |
+      | 66 clean confirmed sales | main 2026-12-03 | 22.3% | 26.1% | 42.4% | 13.6% | -8.5% |
+      | | now | 21.5% | 24.5% | 47.0% | 10.6% | -7.0% |
+
+      72 reports closer, 48 further, 15 unchanged; the capped mean fell on
+      each pass (36.4 -> 33.8, 37.5 -> 35.7, 36.9 -> 35.4). A modest gain:
+      the median barely moved. The grade below is the bigger change for a
+      lender, because it says WHICH reports to trust.
+    - **The confidence grade's table** is in flow 3m (High 26 reports,
+      median miss 18%, 58% within 20%; Low 72, 34% and 19%).
+    - **A records-first prompt is ready and not run**: `PROMPT_EXPERIMENTS`
+      `records` asks the search to price comps from county recorder,
+      assessor and transfer-tax records first and to use asking prices only
+      when fewer than three closings are found. It needs a deploy (or a
+      search key in the session) before `node scripts/truth-test.js
+      --experiment records` can measure it against a control pass.
   - Tests: `test/truth-test.test.js` (the pure half; requiring the script
     runs nothing).

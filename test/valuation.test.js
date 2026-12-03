@@ -99,6 +99,50 @@ test("the band is the middle 70%: wider than the quartiles, narrower than the fu
   assert.ok(freak.high < 120, "a trophy sale must not become the High, got " + freak.high);
 });
 
+// --- 2026-12-03: a commercial Likely is the middle of the comps ------------
+// The mean of the weighted 30th-70th percentiles instead of the one comp at
+// the median (valuation.js, LIKELY_MIDDLE). Low and High do not move.
+
+test("likelyPcts makes Likely the mean of those percentiles and leaves Low and High alone", () => {
+  // Five equal comps sit at the 10th, 30th, 50th, 70th and 90th percentiles.
+  const vals = [100, 105, 110, 150, 160];
+  const median = V.robustPpsfRange(vals);
+  const middle = V.robustPpsfRange(vals, { likelyPcts: V.LIKELY_MIDDLE_PCTS });
+  assert.equal(median.mid, 110);
+  // (105 + 107.5 + 110 + 130 + 150) / 5: the two dearer comps are heard.
+  assert.ok(Math.abs(middle.mid - 120.5) < 1e-9, "got " + middle.mid);
+  assert.equal(middle.low, median.low);
+  assert.equal(middle.high, median.high);
+  assert.ok(middle.mid >= middle.low && middle.mid <= middle.high);
+  // Two comps: their midpoint, as the median was. Symmetric comps: no change.
+  assert.equal(V.robustPpsfRange([100, 200], { likelyPcts: V.LIKELY_MIDDLE_PCTS }).mid, 150);
+  assert.equal(V.robustPpsfRange([90, 100, 110, 120, 130], { likelyPcts: V.LIKELY_MIDDLE_PCTS }).mid, 110);
+  // An empty or missing list is the median.
+  assert.equal(V.robustPpsfRange(vals, { likelyPcts: [] }).mid, 110);
+});
+
+test("Industrial, Office and Retail take the middle; houses, apartments and land keep the median", () => {
+  assert.deepEqual(V.LIKELY_MIDDLE_PCTS, [0.3, 0.4, 0.5, 0.6, 0.7]);
+  for (const t of ["Industrial", "Office", "Retail"]) assert.equal(V.likelyMiddleFor(t), true, t);
+  for (const t of ["Residential", "Multifamily", "Land", "", undefined, "toString", "constructor"]) {
+    assert.equal(V.likelyMiddleFor(t), false, String(t));
+  }
+  // The same five comps, the subject their size, dated today: nothing is
+  // restated, so the only difference is the statistic.
+  const comps = [100, 105, 110, 150, 160].map((p, i) => comp({
+    address: i + " Main St", price_per_sqft: p, size_sqft: 20000, date: "2026-07-01", source_type: "public_record",
+  }));
+  const opts = { subjectSF: 20000, asOf: AS_OF };
+  const office = V.valueFromComps(comps, Object.assign({ propertyType: "Office" }, opts));
+  const house = V.valueFromComps(comps, Object.assign({ propertyType: "Residential" }, opts));
+  assert.equal(office.middle, true);
+  assert.equal(house.middle, false);
+  assert.ok(Math.abs(office.psfMid - 120.5) < 1e-9, "got " + office.psfMid);
+  assert.equal(house.psfMid, 110);
+  assert.equal(office.psfLow, house.psfLow);
+  assert.equal(office.psfHigh, house.psfHigh);
+});
+
 test("compAgeYears is zero for a same-day comp and capped at five years", () => {
   assert.equal(V.compAgeYears(comp({ date: "2026-07-01" }), AS_OF), 0);
   assert.equal(V.compAgeYears(comp({ date: "2010-01-01" }), AS_OF), 5);
@@ -193,6 +237,22 @@ test("compWeight applies the source tier", () => {
   assert.equal(V.compWeight(comp({ source_type: "listing" }), AS_OF, 10000), 0.85);
   assert.equal(V.compWeight(comp({ source_type: "news" }), AS_OF, 10000), 0.7);
   assert.equal(V.compWeight(comp({ source_type: "estimate" }), AS_OF, 10000), 0.5);
+});
+
+test("a listing counts for half in an Industrial, Office or Retail report, and 0.85 elsewhere", () => {
+  const listing = comp({ source_type: "listing" });
+  for (const t of ["Industrial", "Office", "Retail"]) {
+    assert.equal(V.compWeight(listing, AS_OF, 10000, null, { propertyType: t }), 0.5, t);
+    // Only the listing tier moves: a public record or a news closing is as before.
+    assert.equal(V.compWeight(comp({ source_type: "public_record" }), AS_OF, 10000, null, { propertyType: t }), 1, t);
+    assert.equal(V.compWeight(comp({ source_type: "news" }), AS_OF, 10000, null, { propertyType: t }), 0.7, t);
+    // A verified listing is a verified deal, full weight.
+    assert.equal(V.compWeight(comp({ source_type: "listing", verified: true }), AS_OF, 10000, null, { propertyType: t }), 1, t);
+  }
+  for (const t of ["Residential", "Multifamily", "Land", undefined, "constructor"]) {
+    assert.equal(V.compWeight(listing, AS_OF, 10000, null, { propertyType: t }), 0.85, String(t));
+  }
+  assert.equal(V.COMMERCIAL_LISTING_WEIGHT, 0.5);
 });
 
 test("compWeight floors at 0.15 so no comp silently vanishes", () => {
@@ -1158,4 +1218,46 @@ test("an asking price is never trend-indexed; its age still costs it weight", ()
   // The table's "adj" mark reads the same factor, so it cannot claim an
   // adjustment the range did not make.
   assert.equal(V.countedPsf(listed, { subjectSF: 10000, asOf: AS_OF, trendPct: 6, propertyType: "Industrial" }).trend, 1);
+});
+
+test("the confidence grade reads the kind of evidence, how much of it and how far away", () => {
+  // valuation.js confidenceGrade. Measured on 135 saved truth-test reports
+  // (report-and-valuation.md flow 3m): High missed by a median 18%, Low 34%.
+  const asOf = Date.parse("2026-12-01T00:00:00Z");
+  const comp = (source_type, extra) => Object.assign({
+    transaction: "Sale", price_per_sqft: "$150", size_sqft: "20,000",
+    date: "2026-06-01", distance_mi: "2", source_type,
+  }, extra || {});
+  const grade = (comps, type = "Industrial") => V.confidenceGrade(comps, { propertyType: type, subjectSF: 20000, asOf });
+  // Only the commercial types it was measured on.
+  for (const t of ["Residential", "Multifamily", "Land", "", "constructor"]) {
+    assert.equal(grade([comp("public_record"), comp("public_record"), comp("public_record")], t), null, t);
+  }
+  assert.equal(V.confidenceGrade([comp("public_record")], { subjectSF: 20000, asOf }), null, "no type at all");
+  const rec = () => comp("public_record");
+  let g = grade([rec(), rec(), rec()]);
+  assert.equal(g.level, "high"); assert.equal(g.reason, "closings");
+  assert.equal(g.n, 3); assert.equal(g.closings, 3); assert.equal(g.distMed, 2);
+  // Fewer than three priced sale comps; leases and unpriced rows do not count.
+  g = grade([rec(), rec(), comp("public_record", { transaction: "Lease" }), comp("public_record", { price_per_sqft: "", price_or_rate: "" })]);
+  assert.equal(g.level, "low"); assert.equal(g.reason, "few"); assert.equal(g.n, 2);
+  // Half the weight on buildings still for sale.
+  g = grade([rec(), comp("listing", { date: "Active" }), comp("listing", { date: "Listed 2026-10" }), comp("listing", { date: "Active" })]);
+  assert.equal(g.level, "low"); assert.equal(g.reason, "asking");
+  // Sold, but none of it confirmed by a record, a broker or the news.
+  g = grade([comp("listing"), comp("listing"), comp("estimate")]);
+  assert.equal(g.level, "low"); assert.equal(g.reason, "no_closings"); assert.equal(g.closings, 0);
+  // Closed sales, but too far off to speak for this street.
+  g = grade([rec(), comp("public_record", { distance_mi: "12" }), comp("public_record", { distance_mi: "14" }), comp("news", { distance_mi: "22" })]);
+  assert.equal(g.level, "low"); assert.equal(g.reason, "far");
+  // A verified listing and a news report count as closings; an unconfirmed listing does not.
+  g = grade([comp("listing", { verified: true }), comp("news"), comp("listing"), comp("listing"), comp("listing"), comp("listing")]);
+  assert.equal(g.level, "medium"); assert.equal(g.reason, "mixed"); assert.equal(g.closings, 2);
+  // Closed sales 5-10 miles out are Medium, not High.
+  g = grade([rec(), comp("public_record", { distance_mi: "6" }), comp("public_record", { distance_mi: "7" }), comp("public_record", { distance_mi: "8" })]);
+  assert.equal(g.level, "medium");
+  // No distances at all does not block High.
+  g = grade([comp("public_record", { distance_mi: "" }), comp("public_record", { distance_mi: "" }), comp("news", { distance_mi: "" })]);
+  assert.equal(g.level, "high"); assert.equal(g.distMed, null);
+  assert.equal(V.isReportedClosing(comp("news", { date: "Active" })), false, "an asking price is never a closing");
 });

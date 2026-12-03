@@ -76,8 +76,12 @@
   // the center of its weight span on the cumulative scale, with linear
   // interpolation between neighbors, so equal weights reproduce the familiar
   // evenly-spaced percentile positions.
+  //
+  // `opts.likelyPcts` (2026-12-03) makes Likely the mean of those weighted
+  // percentiles instead of the 50th alone: LIKELY_MIDDLE below, the
+  // commercial types only. Low and High are the same either way.
   var BAND_LOW_PCT = 0.15, BAND_HIGH_PCT = 0.85;
-  function robustPpsfRange(vals) {
+  function robustPpsfRange(vals, opts) {
     const items = vals
       .map((x) => (typeof x === "number" ? { v: x, w: 1 } : x))
       .sort((a, b) => a.v - b.v);
@@ -93,8 +97,60 @@
       const t = (p - pos[i]) / (pos[i + 1] - pos[i]);
       return items[i].v + t * (items[i + 1].v - items[i].v);
     };
-    if (n >= 4) return { low: q(BAND_LOW_PCT), mid: q(0.5), high: q(BAND_HIGH_PCT), trimmed: true };
-    return { low: items[0].v, mid: q(0.5), high: items[n - 1].v, trimmed: false };
+    const pcts = opts && Array.isArray(opts.likelyPcts) && opts.likelyPcts.length ? opts.likelyPcts : null;
+    const mid = pcts ? pcts.reduce((sum, p) => sum + q(p), 0) / pcts.length : q(0.5);
+    if (n >= 4) return { low: q(BAND_LOW_PCT), mid, high: q(BAND_HIGH_PCT), trimmed: true };
+    return { low: items[0].v, mid, high: items[n - 1].v, trimmed: false };
+  }
+
+  // Likely, for a commercial building, is the MIDDLE of the comps and not
+  // the one comp at the median (2026-12-03; the owner: "Improve the accuracy
+  // of the market comp pour as much as you can").
+  //
+  // A commercial report values off three to eight sale comps, and with so
+  // few the weighted median is ONE comp's figure, or a straight line between
+  // two: move that one comp and Likely moves with it, while the comps either
+  // side of it, which say nearly as much about the building, count for
+  // nothing. The mean of the weighted 30th, 40th, 50th, 60th and 70th
+  // percentiles listens to the middle few instead. It is still a robust
+  // figure: the cheapest and dearest comps (below the 30th and above the
+  // 70th) move it no more than they moved the median, and it always sits
+  // inside Low to High. With two comps it is their midpoint, as the median
+  // was; with three it leans a little toward the side the comps run further.
+  //
+  // MEASURED two ways, before shipping:
+  //   - The truth test (scripts/truth-test.js), the comps-only score on the
+  //     45 sold buildings, replayed over the saved reports of separate
+  //     searches of the set, median then middle:
+  //       the reports in the server's cache on 2026-12-03: capped mean miss
+  //         36.4% -> 34.8%, median on the 30 confirmed sales 24.1% -> 20.3%,
+  //         closer on 20 buildings and further on 11;
+  //       a fresh pass that night under a prompt experiment: 37.5% ->
+  //         36.8%, closer on 20 and further on 9;
+  //       a fresh control pass after it: 36.9% -> 36.1%, median on the
+  //         confirmed sales 25.7% -> 24.3%, closer on 23 and further on 13.
+  //     Closer on 63 and further on 33 in all. What it costs: a building
+  //     the median happened to land within 10% of can drift past it (within
+  //     10% fell by a building or two on each set) while the far misses
+  //     come in (over 50% fell on two sets of three). .claude/rules/corpus.md
+  //     has the full table.
+  //   - The accuracy lab (scripts/accuracy-lab.js) on the corpus export of
+  //     2026-12-03, hold-one-out over 272 sales: putting the median back
+  //     costs 1.5 points of median miss over all of them (the interval from
+  //     resampling whole markets 0.0 to +2.4), Office +1.5 and Industrial
+  //     +0.3. On 194 HOUSES the middle moved the median the wrong way
+  //     (+0.4), so houses keep the median, which is the size and age
+  //     restatements' rule as well.
+  // Tried beside it and not chosen: the trimean, the mean of the 20th-80th
+  // and 10th-90th, the mean of the quartiles and the median, the weighted
+  // mean and the geometric mean. Several of them scored as well or a little
+  // better on the truth test; only this one was ahead in the lab too.
+  // Multifamily and Land are quoted per unit and per acre (a custom
+  // readValue) and are left alone, as the restatements leave them.
+  var LIKELY_MIDDLE_PCTS = [0.3, 0.4, 0.5, 0.6, 0.7];
+  var LIKELY_MIDDLE = { Industrial: true, Office: true, Retail: true };
+  function likelyMiddleFor(propType) {
+    return Object.prototype.hasOwnProperty.call(LIKELY_MIDDLE, propType) && LIKELY_MIDDLE[propType] === true;
   }
 
   // Display rounding for TOTAL dollar figures. "$926,987" projects a precision
@@ -124,6 +180,27 @@
   // broker's own closed deal, the one provenance they can vouch for
   // personally. Mirrored in comp-gate.js — keep the two in step.
   const TIER_WEIGHT = { verified: 1, user: 1, public_record: 1, listing: 0.85, news: 0.7, estimate: 0.5, broker_vault: 1 };
+
+  // A LISTING counts for half in an Industrial, Office or Retail report
+  // (2026-12-03; the owner: improve the valuation "without relying on
+  // listings and news"). On the truth test's 135 saved reports (45 sold
+  // buildings, three searches each) a report whose comps were all listings
+  // missed by a median 42%, one led by reported closings (public records,
+  // a verified deal, news of a closing) by 23%. Halving a listing's weight
+  // was closer on 47 reports and further on 29, the capped mean miss down
+  // about a point on each of the three searches (34.8% -> 33.8%, 36.8% ->
+  // 35.7%, 36.1% -> 35.4%). A deeper cut scored about the same and is more
+  // of a bet on 45 buildings. Houses keep 0.85: on the corpus lab a lower
+  // listing weight moved them the wrong way (+0.2 points), and their
+  // listings are MLS sales, not asking prices. ⚠ comp-gate.js mirrors this.
+  var COMMERCIAL_LISTING_WEIGHT = 0.5;
+  var COMMERCIAL_LISTING_TYPES = { Industrial: true, Office: true, Retail: true };
+  function tierWeightFor(tier, propType) {
+    if (tier === "listing" && Object.prototype.hasOwnProperty.call(COMMERCIAL_LISTING_TYPES, propType)) {
+      return COMMERCIAL_LISTING_WEIGHT;
+    }
+    return TIER_WEIGHT[tier];
+  }
 
   function tierOf(comp) {
     if (comp.verified === true || String(comp.verified).toLowerCase() === "true") return "verified";
@@ -360,7 +437,7 @@
     if (mi !== null && mi > freePass) w *= Math.pow(0.5, (mi - freePass) / halfLife);
     if (propType === "Residential") w *= priceTierFactor(salePsfOf(c), o.subjectPsf);
     const tier = tierOf(c);
-    if (tier && TIER_WEIGHT[tier] != null) w *= TIER_WEIGHT[tier];
+    if (tier && TIER_WEIGHT[tier] != null) w *= tierWeightFor(tier, propType);
     return Math.max(0.15, w);
   }
 
@@ -523,6 +600,9 @@
     if (!items.length) return null;
 
     let sizeRestated = 0, ageRestated = 0;
+    // Likely is the middle of the comps for a commercial $/SF report
+    // (LIKELY_MIDDLE), the weighted median for everything else.
+    const middle = perSF && likelyMiddleFor(o.propertyType);
     const rr = robustPpsfRange(items.map((x) => {
       const sizeF = perSF ? sizeRestateFactor(numericValue(x.comp.size_sqft), sizeMid, o.propertyType) : 1;
       if (sizeF !== 1) sizeRestated += 1;
@@ -537,7 +617,7 @@
           subjectConstruction: o.subjectConstruction,
         }),
       };
-    }));
+    }), middle ? { likelyPcts: LIKELY_MIDDLE_PCTS } : null);
 
     return {
       psfLow: rr.low, psfMid: rr.mid, psfHigh: rr.high,
@@ -551,7 +631,77 @@
       // restated at the subject's size, and at its vintage.
       sizeRestated,
       ageRestated,
+      // True when Likely is the middle of the comps (LIKELY_MIDDLE) rather
+      // than their weighted median, so a caller can name it truthfully.
+      middle,
     };
+  }
+
+  // How much an Industrial, Office or Retail estimate can be leaned on, read
+  // off the comps it rests on (2026-12-03; the owner: "Build the Confidence
+  // grade", for a lender who must know when to order an appraisal).
+  //
+  // It grades the EVIDENCE, by what the comps are: a closed sale tied to a
+  // record, a verified deal or a news report of a closing is evidence of
+  // what buildings sell for; an asking price is the seller's hope; a listing
+  // page of a "sold" deal sits between. Shares are of the weight each comp
+  // carries in the estimate (compWeight), so a stale or far comp counts for
+  // as little here as it does in the value.
+  //
+  //   low     fewer than 3 priced sale comps, OR asking prices carry half the
+  //           weight or more, OR no comp is a reported closing (all listings
+  //           or estimates), OR the comps sit a median of over 10 miles off.
+  //   high    reported closings carry at least half the weight, asking
+  //           prices under a quarter, at least 3 priced sales, and (when the
+  //           distances are known) a median of 5 miles or less.
+  //   medium  everything else.
+  //
+  // MEASURED on the truth test's 135 saved reports (45 sold buildings, three
+  // searches each; comps only, the building's own sale hidden), with the
+  // thresholds above set from round numbers BEFORE they were scored, not
+  // fitted: .claude/rules/report-and-valuation.md (flow 3m) has the table.
+  // It separates the WEAK reports well (they miss far more, and hold most of
+  // the misses over 50%); "high" is better than the rest but is still an
+  // automated estimate, which is why the page words it as "higher", never
+  // as a guarantee. Commercial $/SF sale reports only: it was measured on
+  // nothing else, so every other type and basis answers null.
+  var CONFIDENCE_TYPES = { Industrial: true, Office: true, Retail: true };
+  function isReportedClosing(c) {
+    if (!c || isOnMarket(c)) return false;
+    return c.verified === true || String(c.verified).toLowerCase() === "true"
+      || c.source_type === "public_record" || c.source_type === "news";
+  }
+  function confidenceGrade(comps, opts) {
+    const o = opts || {};
+    if (!Object.prototype.hasOwnProperty.call(CONFIDENCE_TYPES, o.propertyType)) return null;
+    const sf = o.subjectSF;
+    const sizeMid = sf && typeof sf === "object"
+      ? ((Number(sf.min) || 0) + (Number(sf.max) || 0)) / 2 : (Number(sf) || 0);
+    const items = (comps || [])
+      .filter((c) => c && !String(c.transaction || "").toLowerCase().startsWith("lease"))
+      .filter((c) => salePsfOf(c) > 0)
+      .map((c) => ({ c, w: compWeight(c, o.asOf, sizeMid, o.subjectYear, {
+        propertyType: o.propertyType, radiusMiles: o.radiusMiles,
+        subjectPsf: o.subjectPsf, subjectConstruction: o.subjectConstruction,
+      }) }));
+    const n = items.length;
+    const total = items.reduce((s, x) => s + x.w, 0);
+    const share = (pred) => (total > 0 ? items.filter((x) => pred(x.c)).reduce((s, x) => s + x.w, 0) / total : 0);
+    const closedShare = share(isReportedClosing);
+    const askShare = share(isOnMarket);
+    const closings = items.filter((x) => isReportedClosing(x.c)).length;
+    const dists = items.map((x) => distanceMiles(x.c)).filter((d) => d !== null).sort((a, b) => a - b);
+    const distMed = dists.length ? (dists.length % 2 ? dists[dists.length >> 1]
+      : (dists[dists.length / 2 - 1] + dists[dists.length / 2]) / 2) : null;
+    // The first reason that holds is the one the page says.
+    let level, reason;
+    if (n < 3) { level = "low"; reason = "few"; }
+    else if (askShare >= 0.5) { level = "low"; reason = "asking"; }
+    else if (closings === 0) { level = "low"; reason = "no_closings"; }
+    else if (distMed !== null && distMed > 10) { level = "low"; reason = "far"; }
+    else if (closedShare >= 0.5 && askShare < 0.25 && (distMed === null || distMed <= 5)) { level = "high"; reason = "closings"; }
+    else { level = "medium"; reason = "mixed"; }
+    return { level, reason, n, closings, closedShare, askShare, distMed };
   }
 
   // The $/SF one sale comp COUNTS as: its reported figure, indexed to the
@@ -1905,8 +2055,8 @@
     isNetLease, NET_LEASE_TYPES, NET_LEASE_CENTER_TYPE,
     capRateOf, capRateBand, netLeaseValue, impliedCapRate,
     CAP_RATE_MIN, CAP_RATE_MAX, CAP_BAND_MIN_COMPS,
-    numericValue, salePsfOf, robustPpsfRange, BAND_LOW_PCT, BAND_HIGH_PCT, heroRound,
-    TIER_WEIGHT, tierOf, compDateMs, isOnMarket, compAgeYears, yearOf, distanceMiles, distanceHalfLifeMiles,
+    numericValue, salePsfOf, robustPpsfRange, BAND_LOW_PCT, BAND_HIGH_PCT, LIKELY_MIDDLE, LIKELY_MIDDLE_PCTS, likelyMiddleFor, heroRound,
+    TIER_WEIGHT, COMMERCIAL_LISTING_WEIGHT, COMMERCIAL_LISTING_TYPES, tierWeightFor, confidenceGrade, CONFIDENCE_TYPES, isReportedClosing, tierOf, compDateMs, isOnMarket, compAgeYears, yearOf, distanceMiles, distanceHalfLifeMiles,
     defaultFreePassMiles, constructionMismatch, CONSTRUCTION_MISMATCH,
     parseRadiusMiles, radiusClaimContradicted, RADIUS_CLAIM_SLACK,
     priceTierFactor, PRICE_TIER_RATIO,

@@ -283,6 +283,20 @@ test("the gate reads a comp's date exactly as valuation.js does", () => {
   assert.equal(text(G.compDateMs), text(V.compDateMs), "the two compDateMs bodies must stay textually identical");
 });
 
+test("the gate weighs a listing by property type exactly as valuation.js does", () => {
+  const V = require("../valuation");
+  const G = require("../comp-gate");
+  for (const t of ["Industrial", "Office", "Retail", "Residential", "Multifamily", "Land", undefined]) {
+    for (const source_type of ["listing", "news", "public_record", "estimate"]) {
+      const c = comp({ source_type });
+      assert.equal(G.compWeight(c, NOW, 50000, { propertyType: t }), V.compWeight(c, NOW, 50000, null, { propertyType: t }),
+        `${source_type} in a ${t} report`);
+    }
+  }
+  const text = (fn) => fn.toString().replace(/^\s+/gm, "");
+  assert.equal(text(G.tierWeightFor), text(V.tierWeightFor), "the two tierWeightFor bodies must stay textually identical");
+});
+
 test("a quarter-dated comp ranks by its real age, not as if it closed today", () => {
   // "Q3 2024" was unreadable, so it read as undated and outranked every dated comp.
   const comps = [

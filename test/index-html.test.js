@@ -4258,7 +4258,7 @@ test("under a size-restated band the ticks and the outlier chip both read the co
   // Raw ticks under a restated band put the whole tint past the last comp on
   // the sample report (74,000 SF subject, every comp larger). The scatter and
   // the chip are a pair, so they switch together, off one flag.
-  assert.match(html, /trimmed: val\.trimmed,\s*restated: val\.sizeRestated > 0 \|\| val\.ageRestated > 0,\s*sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0 \}/);
+  assert.match(html, /trimmed: val\.trimmed,\s*restated: val\.sizeRestated > 0 \|\| val\.ageRestated > 0,\s*sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0, middle: !!val\.middle \}/);
   assert.match(html, /const restatedTicks = psfBand && psfBand\.restated\s*\? saleComps\.map\(\(x\) => \(countedPsf\(x\.comp, \{/);
   // The ticks are counted with the year valueFromComps was handed, or an
   // aged band would sit over unaged ticks.
@@ -4313,6 +4313,15 @@ test("a restated Likely is labelled as the median at your size, on screen and in
   assert.equal(label({ restated: false }, true), "Comp median $/SF");
   assert.equal(label({ restated: true, sized: true }, true), "Median $/SF at your size");
   assert.equal(label({ restated: true, sized: false, aged: true }, true), "Adjusted median $/SF");
+  // Since 2026-12-03 a commercial Likely is the middle of the comps, not their
+  // median (valuation.js LIKELY_MIDDLE), and the band says so.
+  assert.equal(label({ restated: false, middle: true }), "middle of the comps");
+  assert.equal(label({ restated: true, sized: true, middle: true }), "middle at your size");
+  assert.equal(label({ restated: true, sized: false, aged: true, middle: true }), "adjusted middle");
+  assert.equal(label({ restated: false, middle: true }, true), "Middle of the comps $/SF");
+  assert.equal(label({ restated: true, sized: true, middle: true }, true), "Middle $/SF at your size");
+  assert.equal(label({ restated: true, sized: false, aged: true, middle: true }, true), "Adjusted middle $/SF");
+  assert.match(html, /sized: val\.sizeRestated > 0, aged: val\.ageRestated > 0, middle: !!val\.middle \}/);
   assert.match(html, /setPpsf\("ownerMidPpsf", "at " \+ ppsf0\(rr\.mid\) \+ "\/SF · " \+ restatedMedianLabel\(psfBand\)\);/);
   assert.match(html, /\[restatedMedianLabel\(currentPsfBand, true\), xlsxMoney\(lastValuation\.median_psf\)\]/);
   // The portfolio snapshot posted to the server keeps exactly its four fields.
@@ -4472,4 +4481,44 @@ test("net lease mode: the NOI stays in the browser", () => {
   // meta.subject.noi, which /api/comps never receives and /api/share strips.
   const fn = liftFn("  function netLeaseValuation(parsed, meta) {") + liftFn("  function renderNetLeaseComparison(parsed, card) {");
   assert.doesNotMatch(fn, /fetch\(|acctApi\(|localStorage|sessionStorage/);
+});
+
+test("the hero's confidence line says the grade in words, only for a comps-led $/SF figure", () => {
+  // valuation.js confidenceGrade decides the grade; drawConfidence says it.
+  // No percentage ever reaches the page, and a Low says what to do.
+  const fns = liftFn("  function confidenceSentence(g) {") + liftFn("  function drawConfidence(g) {");
+  const tags = html.match(/const CONFIDENCE_TAGS = \{[^}]*\};/);
+  assert.ok(tags, "could not find CONFIDENCE_TAGS");
+  const el = { textContent: "", children: [], classList: { set: new Set(["hidden"]), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); } },
+    appendChild(n) { this.children.push(n); this.textContent += n.textContent; } };
+  const doc = { getElementById: (id) => (id === "ownerConfidence" ? el : null),
+    createElement: () => ({ textContent: "", className: "", title: "" }),
+    createTextNode: (t) => ({ textContent: t }) };
+  const draw = new Function("document", tags[0] + fns + "return drawConfidence;")(doc);
+  const say = (g) => { el.children = []; draw(g); return el.classList.set.has("hidden") ? null : el.textContent; };
+  assert.equal(say(null), null);
+  assert.equal(say({ level: "high", reason: "closings", closedShare: 0.8, askShare: 0, distMed: 2.4 }),
+    "Higher confidence Most of the weight is on closed sales from public records, broker-verified deals or the news, a median of 2 miles away.");
+  assert.equal(el.children[0].className, "conf-tag high");
+  assert.match(el.children[0].title, /never an appraisal/);
+  assert.equal(say({ level: "high", reason: "closings", closedShare: 1, askShare: 0, distMed: null }),
+    "Higher confidence Most of the weight is on closed sales from public records, broker-verified deals or the news.");
+  assert.match(say({ level: "medium", reason: "mixed", closedShare: 0.3, askShare: 0.2, distMed: 3 }), /^Medium confidence Closed sales carry only part of the weight/);
+  assert.match(say({ level: "medium", reason: "mixed", closedShare: 0.7, askShare: 0, distMed: 7.2 }), /a median of 7 miles away, so read the range as a guide\.$/);
+  for (const [reason, words] of [["few", /Fewer than three/], ["asking", /asking prices, not closed sales/],
+    ["no_closings", /None of these comps is a closed sale/], ["far", /a median of 14 miles away/]]) {
+    const line = say({ level: "low", reason, closedShare: 0, askShare: 0.6, distMed: 14 });
+    assert.match(line, /^Low confidence /, reason);
+    assert.match(line, words, reason);
+    assert.match(line, /Get an appraisal before relying on it\.$/, reason);
+  }
+  assert.equal(say({ level: "bogus" }), null);
+  // No figure in it is an accuracy claim.
+  assert.doesNotMatch(fns + tags[0], /%|accura/i);
+  // Wired: reset every render, hidden while a report assembles, drawn only
+  // when the comps (not the building's own sale) lead.
+  assert.match(html, /trustEl\.textContent = "";\n    drawConfidence\(null\);/);
+  assert.match(html, /"ownerTrust", "ownerConfidence", "ownerTrustHowWrap"/);
+  assert.match(html, /if \(!led && typeof VALUATION\.confidenceGrade === "function"\) \{\n        drawConfidence\(VALUATION\.confidenceGrade\(saleComps\.map\(\(x\) => x\.comp\), \{/);
+  assert.match(html, /<p id="ownerConfidence" class="hidden text-xs text-ink-mute mt-2"><\/p>/);
 });

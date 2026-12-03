@@ -1048,6 +1048,115 @@ and exporting each slide to PNG (a PowerShell one-liner, no dependency).
    Pictures (the sample report with its subject marked built in 2024, before
    and after) were taken on the stand-in server, desktop and phone.
 
+3l. **A commercial Likely is the middle of the comps, not the one comp at
+   the median (2026-12-03; the owner: "Improve the accuracy of the market
+   comp pour as much as you can", the night before a lender meeting).**
+   `robustPpsfRange(vals, { likelyPcts })` makes Likely the mean of the
+   weighted 30th, 40th, 50th, 60th and 70th percentiles
+   (`LIKELY_MIDDLE_PCTS`), and `valueFromComps` passes them for Industrial,
+   Office and Retail only (`LIKELY_MIDDLE`, `likelyMiddleFor`). Low and High
+   are the same 15th and 85th as before (3h). `valuation.js`'s comment above
+   `LIKELY_MIDDLE_PCTS` is the specification and holds the measurements.
+   - **Why.** A commercial report values off three to eight sale comps, and
+     with so few the weighted median is one comp's figure: the comps either
+     side of it count for nothing. The middle of the comps listens to the
+     middle few and still ignores the cheapest and dearest.
+   - **Measured** on the truth test's comps-only score, replayed over three
+     sets of saved reports of the 45 sold buildings, and in the accuracy lab
+     (corpus.md has both). Houses keep the median: the lab moved them the
+     wrong way, which is the size and age restatements' rule too.
+   - **It is named "middle", never "median".** `valueFromComps` returns
+     `middle: true`, the hero's band carries it (`psfBand.middle`) and
+     `restatedMedianLabel` reads "middle of the comps", "middle at your size"
+     or "adjusted middle" (the Excel label follows), because the table's
+     footer still prints the plain median of the $/SF column and a Likely
+     called a median that is not one would put two "medians" on one report.
+     The home page's sample reads "middle at your size" and "Weighted middle
+     of 5 sale comps"; its three figures did not move (the old median and
+     the new middle both round to $219/SF there). `lastValuation.median_psf`
+     keeps its key: it is posted as the portfolio snapshot.
+   - **Nothing else had to move.** The cap-rate band (`capRateBand`), the
+     lease rent range and the per-unit and per-acre bases keep the median.
+     `compWeight` is untouched (the ⚠ pair with comp-gate.js did not move)
+     and a locked report's `basisRow` already carries everything, so a free
+     report's range still matches Pro. Bulk rows, building sheets, the
+     backtest and `/admin`'s accuracy card follow through `valueFromComps`. A
+     saved property's value can step the next time it is refreshed.
+     `scripts/accuracy-lab.js --only "likely ="` re-measures it (the median
+     back, the middle for houses too, and six other statistics).
+
+3m. **A commercial listing counts half, and the hero grades its evidence
+   (2026-12-03; the owner, after 3l: "Build the Confidense grade, but also,
+   try your hardest to improve the raw evaluations methetheds as much as you
+   can without relying on listings and news").** Two changes, both
+   Industrial, Office and Retail only, both measured on the same 135 saved
+   truth-test reports as 3l (corpus.md has the tables).
+   - **A listing's weight is 0.5 in a commercial report** (was 0.85):
+     `COMMERCIAL_LISTING_WEIGHT`, `COMMERCIAL_LISTING_TYPES`, and
+     `tierWeightFor(tier, propType)`, which `compWeight` now asks for the
+     source factor. Public records and broker-verified deals stay 1, the news
+     0.7, an estimate 0.35, and a listing in a house, multifamily or land
+     report keeps 0.85 (the corpus lab moved houses the wrong way when their
+     listings were cut). **⚠ comp-gate.js mirrors `tierWeightFor` and both
+     constants**, text for text, and `test/comp-gate.test.js` holds the two
+     to one weight per property type. Why: 388 of the 597 sale comps in
+     those reports were listings (189 of them still for sale) against 23 from
+     public records, and a listing's figure sat further from the building's
+     sale than a record's on every pass. Measured: 47 reports closer, 29
+     further; the mean miss fell on all three passes. The home page's
+     sample High moved from $231/SF to $232/SF with it (its total did not). 0.3 and 0.7 were tried
+     (`scripts/accuracy-lab.js` carries both as variants) and 0.5 measured
+     best.
+   - **The confidence grade** is `VALUATION.confidenceGrade(comps, opts)`:
+     `null` outside the three commercial types, else `{ level, reason, n,
+     closings, closedShare, askShare, distMed }`. Over the priced sale comps,
+     weighted by `compWeight` with the hero's own options, it reads what
+     share of the weight is on a REPORTED CLOSING (`isReportedClosing`: a
+     public record, a broker-verified deal or a news report of a closed sale,
+     never an asking price), what share is on a building still for sale
+     (`isOnMarket`), how many closings there are, and the comps' median
+     distance. The first rule that holds decides it: fewer than 3 comps, Low
+     ("few"); half the weight or more on asking prices, Low ("asking"); no
+     closing at all, Low ("no_closings"); a median over 10 miles, Low
+     ("far"); half or more on closings, under a quarter on asking prices and
+     a median within 5 miles (or no distances), High ("closings"); else
+     Medium ("mixed"). The thresholds are round numbers chosen before the
+     check, not fitted. Measured on the 135 reports, comps only:
+
+     | Grade | Reports | Median miss | Within 20% | Missed by over 50% |
+     |---|---|---|---|---|
+     | High | 26 (19%) | 18% | 58% | 12% |
+     | Medium | 37 (27%) | 28% | 38% | 27% |
+     | Low | 72 (53%) | 34% | 19% | 25% |
+
+     Of the 31 misses over 50%, 18 were graded Low, 10 Medium and 3 High.
+     The split held on each of the three passes. Among the clean confirmed
+     sales, High's median miss was 15%, 67% within 20%.
+   - **The page says it in words, never in numbers.** `drawConfidence(g)` in
+     index.html writes `#ownerConfidence` under the trust line: a tag
+     (`.conf-tag.high|medium|low`, "Higher confidence", "Medium confidence",
+     "Low confidence") and one sentence from `confidenceSentence(g)` saying
+     which evidence earned it; every Low ends "Get an appraisal before
+     relying on it." No percentage reaches the page (the table above is for
+     us, and no page states an accuracy figure), and "Higher" is a grade,
+     not a promise. The tag's `title` says how it is graded and that the
+     figure is an automated estimate, never an appraisal.
+   - **Drawn only for a comps-led $/SF figure.** `renderOwnerHero` hides it
+     every render (`drawConfidence(null)` beside the trust line's reset),
+     `beginAssembly` hides it, and only the comps-led $/SF branch draws it,
+     and not when the building's own sale is weighed in (`led`): that figure
+     starts from the sale, and a grade of the comps would read as a grade of
+     the headline (rule 17). Lease-only, net-lease, income-led, per-unit and
+     per-acre heroes show none. Prints and captures with the hero (a plain
+     paragraph, an inline-block tag: the PNG exporter draws no flex gap).
+   - **The sample report reads Low** ("The comps sit a median of 14 miles
+     away"): its subject is in Dallas and its comps in Grand Prairie and
+     Arlington. Left as it is; moving the sample is the owner's call.
+   - Not done: the grade in the Excel and PowerPoint exports, the
+     Collateral Check, bulk rows and `/admin`'s accuracy card. Tests:
+     `test/valuation.test.js` (the rule), `test/index-html.test.js` (the
+     words and the wiring), `test/comp-gate.test.js` (the mirror).
+
 3. **All valuation math is client-side; the model only supplies market
    figures.** (Since 2026-11-27 the comps' range below is blended with the
    building's own recent sale when the report holds a vetted one: the note at

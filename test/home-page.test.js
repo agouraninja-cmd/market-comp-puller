@@ -91,7 +91,10 @@ test("the rendered card shows those figures, says weighted, and stays Illustrati
     assert.ok(card.includes(`<div class="hmfig">${value}</div><div class="hmpsf">at ${psf}/SF`),
       key + " is not rendered as " + value + " at " + psf + "/SF");
   }
-  assert.match(card, /Weighted median of 5 sale comps/, "the median row must say it is weighted");
+  // Likely is the middle of the comps since 2026-12-03 (valuation.js
+  // LIKELY_MIDDLE), and the row and the tile say so, as the report does.
+  assert.match(card, /Weighted middle of 5 sale comps/, "the Likely row must say it is weighted");
+  assert.match(card, /middle at your size<\/div>/, "Likely's tile must name it as the report does");
   assert.doesNotMatch(card, />Median of 5/, "a plain 'Median' label is the claim this file exists to stop");
   assert.ok(card.includes(`&asymp; ${SAMPLE_RANGE.mid.value}`), "the working beside the median must match Likely");
   assert.match(card, /<span class="ill">Illustrative<\/span>/, "keep the Illustrative label");

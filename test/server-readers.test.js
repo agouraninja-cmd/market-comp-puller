@@ -2,7 +2,7 @@
 
 // Small pure readers that live inside server.js, lifted out of its source
 // and run: the report cache key, the corpus's number reader and (2026-12-03)
-// the vault read's query. server.js
+// the vault read's query and the recent-search payload. server.js
 // cannot be required (it boots), and neither function touches anything but
 // its arguments, so the text itself is evaluated. If either is renamed or
 // stops being a plain top-level function, lift() fails loudly.
@@ -138,4 +138,58 @@ test("ownCompsQuery builds the vault read it always did, user first", () => {
   assert.match(q, /&limit=10&offset=0$/);
   assert.ok(q.startsWith(`broker_comps?user_id=eq.${id}&`), "scoped by user_id first");
   assert.match(ownCompsQuery(id, { limit: 99999 }), /&limit=1000&/);
+});
+
+test("recentPayloadFor files a bulk row exactly as saveBulkValuationToRecents did", () => {
+  // Pulled out on 2026-12-03 for the Claude connector. `before` is the inline
+  // payload saveBulkValuationToRecents built until then, kept here verbatim
+  // so the two can be compared byte for byte.
+  const recentPayloadFor = new Function(`${lift("recentPayloadFor")}\nreturn recentPayloadFor;`)();
+  const before = (job, item, report, valued) => ({
+    meta: {
+      address: item.address,
+      type: job.property_type,
+      note: job.note || "",
+      months: job.months,
+      txFocus: job.tx_focus || "both",
+      generatedAt: (valued && valued.as_of) || new Date().toISOString(),
+      subject: {
+        sizeMin: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
+        sizeMax: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
+        priceMin: (item.subject && item.subject.asking) || null,
+        priceMax: (item.subject && item.subject.asking) || null,
+        noi: (item.subject && item.subject.noi) || null,
+        capRate: (item.subject && item.subject.capRate) || null,
+        details: (item.subject && item.subject.details) || {},
+      },
+      assumptions: null,
+      curation: null,
+    },
+    data: report,
+  });
+  // The call saveBulkValuationToRecents now makes.
+  const after = (job, item, report, valued) => recentPayloadFor({
+    address: item.address, type: job.property_type, note: job.note, months: job.months,
+    txFocus: job.tx_focus, generatedAt: valued && valued.as_of,
+    sizeSqft: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
+    asking: item.subject && item.subject.asking, noi: item.subject && item.subject.noi,
+    capRate: item.subject && item.subject.capRate, details: item.subject && item.subject.details,
+  }, report);
+  const report = { comps: [{ address: "1 A St" }], summary: "s" };
+  const asOf = "2026-12-01T00:00:00.000Z";
+  const cases = [
+    [{ property_type: "Industrial", months: 24 }, { address: "1 A St, Boise, ID", size_sqft: 0 }, report, null],
+    [{ property_type: "Office", months: 36, note: "corner", tx_focus: "sales" },
+      { address: "2 B St, Boise, ID", size_sqft: "18000", subject: { asking: 2500000, noi: 180000, capRate: 7.2, details: { building_class: "A" } } },
+      report, { as_of: asOf, size_sqft: 20000 }],
+    [{ property_type: "Retail", months: 12 }, { address: "3 C St, Boise, ID", size_sqft: 5000, subject: {} },
+      report, { as_of: asOf, size_sqft: 0 }],
+  ];
+  for (const [job, item, rep, valued] of cases) {
+    // A null `valued` stamps the wall clock on both sides; take it out of
+    // the comparison rather than racing it.
+    const a = before(job, item, rep, valued), b = after(job, item, rep, valued);
+    if (!valued) { a.meta.generatedAt = b.meta.generatedAt = "now"; }
+    assert.equal(JSON.stringify(b), JSON.stringify(a), item.address);
+  }
 });

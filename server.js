@@ -13714,40 +13714,61 @@ function round2(v) {
  * everybody, and a full desk must not be able to silently swallow a row from a
  * run the member already paid for.
  */
-async function saveBulkValuationToRecents(user, job, item, report, valued) {
-  const payload = {
-    // The shape index.html saves, field for field. A row written here has to
-    // be indistinguishable from one written by a search, or the report it
-    // reopens will render differently from every other one.
+// The recent-search payload for a report the SERVER ran (pulled out of
+// saveBulkValuationToRecents on 2026-12-03 so the Claude connector files its
+// reports the same way). The shape index.html saves, field for field. A row
+// written here has to be indistinguishable from one written by a search, or
+// the report it reopens will render differently from every other one.
+function recentPayloadFor({
+  address, type, note, months, txFocus, generatedAt, sizeSqft, asking, noi, capRate, details,
+}, report) {
+  return {
     meta: {
-      address: item.address,
-      type: job.property_type,
-      note: job.note || "",
-      months: job.months,
-      txFocus: job.tx_focus || "both",
-      // The date the row was valued at, which the reopened report values at
-      // too (index.html asOfOf). Without it the page used the wall clock, and
-      // a report leaning on its own sale drifted from its row as it aged.
-      generatedAt: (valued && valued.as_of) || new Date().toISOString(),
-      // The row's own facts (051) land where a hand-run report keeps them, so
-      // the reopened report shows its income approach, its asking-price
-      // check and its per-type details exactly as if they had been typed.
-      // `valued` is null for an unvalued row; the size then falls back to
-      // what the row itself carried.
+      address,
+      type,
+      note: note || "",
+      months,
+      txFocus: txFocus || "both",
+      // The date the report was valued at, which the reopened report values
+      // at too (index.html asOfOf). Without it the page used the wall clock,
+      // and a report leaning on its own sale drifted from its row as it aged.
+      generatedAt: generatedAt || new Date().toISOString(),
+      // The property's own facts (051) land where a hand-run report keeps
+      // them, so the reopened report shows its income approach, its
+      // asking-price check and its per-type details exactly as if they had
+      // been typed.
       subject: {
-        sizeMin: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
-        sizeMax: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
-        priceMin: (item.subject && item.subject.asking) || null,
-        priceMax: (item.subject && item.subject.asking) || null,
-        noi: (item.subject && item.subject.noi) || null,
-        capRate: (item.subject && item.subject.capRate) || null,
-        details: (item.subject && item.subject.details) || {},
+        sizeMin: sizeSqft || null,
+        sizeMax: sizeSqft || null,
+        priceMin: asking || null,
+        priceMax: asking || null,
+        noi: noi || null,
+        capRate: capRate || null,
+        details: details || {},
       },
       assumptions: null,
       curation: null,
     },
     data: report,
   };
+}
+
+async function saveBulkValuationToRecents(user, job, item, report, valued) {
+  const payload = recentPayloadFor({
+    address: item.address,
+    type: job.property_type,
+    note: job.note,
+    months: job.months,
+    txFocus: job.tx_focus,
+    generatedAt: valued && valued.as_of,
+    // `valued` is null for an unvalued row; the size then falls back to what
+    // the row itself carried.
+    sizeSqft: (valued && valued.size_sqft) || (Number(item.size_sqft) > 0 ? Number(item.size_sqft) : null),
+    asking: item.subject && item.subject.asking,
+    noi: item.subject && item.subject.noi,
+    capRate: item.subject && item.subject.capRate,
+    details: item.subject && item.subject.details,
+  }, report);
   // portfolio-match.js owns "is this the same property" for both tables, so a
   // row filed here is the row a later hand-run absorbs rather than duplicates.
   //
@@ -13863,6 +13884,164 @@ async function runBulkJob(job, items, user, ent, opts) {
   } finally {
     bulkRunning.delete(String(job.id));
   }
+}
+
+/**
+ * Start a bulk run for a member and answer { status, body } (pulled out of
+ * POST /api/bulk on 2026-12-03 so the Claude connector starts runs through
+ * the same refusals). `input` is the route's body: { text, type, months,
+ * note, label, txFocus, subject }.
+ *
+ * The caller must already have passed openBulk's ladder (signed in,
+ * ent.canBulkValue, a database): nothing here asks again. A throw is the
+ * caller's 500.
+ */
+async function startBulkJob(user, ent, input) {
+  const { text, type, months, note, label, txFocus, subject } = input;
+  const typeOk = VAULT.PROPERTY_TYPES.find((t) => t === String(type));
+  if (!typeOk) {
+    return { status: 400, body: { error: `Pick a property type: ${VAULT.PROPERTY_TYPES.join(", ")}.` } };
+  }
+  // The single form's Focus select, for the whole job (2026-09-04).
+  // Refused by name rather than defaulted: the no-fallthrough rule.
+  const txOk = BULK.normalizeTxFocus(txFocus);
+  if (!txOk) {
+    return { status: 400, body: { error: "Focus must be sales, leases or both." } };
+  }
+  const monthsOk = ENT.clampLookback(months, ent);
+  const noteOk = String(note || "").trim().slice(0, 200);
+  const labelOk = String(label || "").trim().slice(0, 120);
+  const detailKeys = TYPE_COMP_FIELDS[typeOk].fields;
+
+  const parsed = BULK.parseAddressList(text, { max: ent.bulkMaxAddresses, detailKeys });
+  if (!parsed.rows.length) {
+    return { status: 400, body: {
+      error: "No usable addresses in that list.",
+      skipped: parsed.skipped, warnings: parsed.warnings,
+    } };
+  }
+  // The form's per-property fields (size, asking price, NOI, cap rate,
+  // the type's details) apply to a ONE-address run only — they
+  // describe a property, and a list's rows bring their own through
+  // the upload's columns. Whitelisted twice: normalizeSubject to the
+  // type's keys, then sanitizeSubjectDetails for the enum values,
+  // exactly as /api/comps treats subjectDetails.
+  if (parsed.rows.length === 1 && subject && typeof subject === "object") {
+    const one = parsed.rows[0];
+    const s = BULK.normalizeSubject(subject, detailKeys);
+    if (s) one.subject = { ...(one.subject || {}), ...s };
+    const sz = Number(subject.sizeSqft);
+    if (sz > 0 && !one.size_sqft) one.size_sqft = Math.round(sz);
+  }
+  for (const r of parsed.rows) {
+    if (r.subject && r.subject.details) {
+      const clean = sanitizeSubjectDetails(typeOk, r.subject.details);
+      if (Object.keys(clean).length) r.subject.details = clean; else delete r.subject.details;
+      if (!Object.keys(r.subject).length) r.subject = null;
+    }
+  }
+
+  // One live job per member. Checked against the DATABASE, and a
+  // stalled one is reaped first so a deploy mid-run cannot lock
+  // somebody out of their own tool until the stall window expires.
+  const live = await reapStalledBulkJob(user.id, await activeBulkJob(user.id));
+  if (live && live.status === "running") {
+    return { status: 409, body: {
+      error: "A bulk run is already going. Wait for it to finish, or cancel it first.",
+      code: "job_running", job: bulkJobRow(live),
+    } };
+  }
+
+  // The per-member daily ceiling. Checked BEFORE the job is created,
+  // so a refusal costs nothing and leaves nothing to clean up — and
+  // refusing the whole list rather than quietly running the part that
+  // fits, because a list silently shortened reads as a list fully
+  // valued. It says how many are left and when it resets, which is
+  // what makes it actionable rather than merely a wall.
+  //
+  // Fails OPEN on a read error: a member must not be locked out of a
+  // tool they pay for because one count query failed, and
+  // one-job-at-a-time plus the 50-address cap still bound the damage.
+  let usedToday = 0;
+  try {
+    usedToday = await bulkAddressesUsedToday(user.id, BULK_DAILY_ADDRESSES);
+  } catch (err) {
+    console.error("bulk daily count failed (allowing the run):", err.message);
+  }
+  const leftToday = Math.max(0, BULK_DAILY_ADDRESSES - usedToday);
+  if (parsed.rows.length > leftToday) {
+    return { status: 429, body: {
+      error: leftToday === 0
+        ? `You have valued ${BULK_DAILY_ADDRESSES} addresses today, which is the daily limit. It resets at midnight UTC.`
+        : `That list is ${parsed.rows.length} addresses and you have ${leftToday} left today (the daily limit is ${BULK_DAILY_ADDRESSES}). Trim the list, or come back after midnight UTC.`,
+      code: "daily_limit",
+      left_today: leftToday,
+      daily_limit: BULK_DAILY_ADDRESSES,
+    } };
+  }
+
+  // Checked HERE, before a job exists, because callAnthropicOnce has
+  // no key guard of its own — /api/comps guards at the route and this
+  // is the second route that reaches it. Without this a keyless
+  // deployment would create a job and then fire fifty outbound
+  // requests carrying an empty key, one per address.
+  if (!providerApiKey()) {
+    return { status: 503, body: {
+      error: `Server is missing the ${PROVIDER.apiKeyEnv} environment variable.`,
+    } };
+  }
+
+  const now = new Date().toISOString();
+  // tx_focus and subject (migration 051) are named ONLY when they
+  // carry a non-default value, so a default run still starts against
+  // a schema 051 has not reached; a run that USES them 400s at
+  // PostgREST into the 503 below until it has. Migrate first anyway.
+  const jobRows = await sbRequest("POST", "bulk_jobs", {
+    user_id: user.id, property_type: typeOk, months: monthsOk,
+    note: noteOk, label: labelOk || null,
+    ...(txOk !== "both" ? { tx_focus: txOk } : {}),
+    status: "running", total: parsed.rows.length, done_count: 0,
+    heartbeat_at: now, created_at: now,
+  }, { prefer: "return=representation" });
+  const job = jobRows && jobRows[0];
+  if (!job) return { status: 503, body: { error: "Could not start that run. Please try again." } };
+
+  const itemRows = await sbRequest("POST", "bulk_job_items",
+    parsed.rows.map((r, i) => ({
+      job_id: job.id, user_id: user.id, position: i,
+      address: r.address, label: r.label, size_sqft: r.size_sqft,
+      ...(r.subject ? { subject: r.subject } : {}),
+      status: "queued", created_at: now,
+    })), { prefer: "return=representation" });
+  if (!Array.isArray(itemRows) || !itemRows.length) {
+    await patchBulkJob(user.id, job.id, { status: "failed", finished_at: new Date().toISOString() });
+    return { status: 503, body: { error: "Could not start that run. Please try again." } };
+  }
+
+  // Sorted once, for both consumers: the worker needs a defined order
+  // and the page needs the rows in the order they were pasted.
+  // PostgREST returns an insert's rows in insertion order today; that
+  // is not something to depend on for a list somebody is reading.
+  const ordered = itemRows.slice().sort((a, b) => a.position - b.position);
+
+  logEvent("bulk_start", { prop_type: typeOk, source: parsed.header ? "upload" : "paste" });
+  // Fire and forget, deliberately: the run outlives this request by
+  // half an hour, so awaiting it would hold a socket open for the
+  // whole job and time out long before it finished. The member closes
+  // the tab; the rows land anyway.
+  runBulkJob(job, ordered, user, ent)
+    .catch((err) => console.error("bulk job crashed:", err.message));
+
+  const startedItems = ordered.map(bulkItemRow);
+  return { status: 200, body: {
+    job: bulkJobRow(job),
+    items: startedItems,
+    // So the bar opens with its estimate instead of waiting four
+    // seconds for the first poll to bring one.
+    progress: await bulkProgressFor(job, startedItems),
+    skipped: parsed.skipped, warnings: parsed.warnings,
+    duplicates: parsed.duplicates, truncated: parsed.truncated,
+  } };
 }
 
 // ---------------------------------------------------------------------------
@@ -27945,151 +28124,10 @@ const server = http.createServer((req, res) =>
             return sendJson(res, 429, { error: "Too many attempts. Please wait a moment." });
           }
 
-          const { text, type, months, note, label, txFocus, subject } = JSON.parse(body || "{}");
-          const typeOk = VAULT.PROPERTY_TYPES.find((t) => t === String(type));
-          if (!typeOk) {
-            return sendJson(res, 400, { error: `Pick a property type: ${VAULT.PROPERTY_TYPES.join(", ")}.` });
-          }
-          // The single form's Focus select, for the whole job (2026-09-04).
-          // Refused by name rather than defaulted: the no-fallthrough rule.
-          const txOk = BULK.normalizeTxFocus(txFocus);
-          if (!txOk) {
-            return sendJson(res, 400, { error: "Focus must be sales, leases or both." });
-          }
-          const monthsOk = ENT.clampLookback(months, ent);
-          const noteOk = String(note || "").trim().slice(0, 200);
-          const labelOk = String(label || "").trim().slice(0, 120);
-          const detailKeys = TYPE_COMP_FIELDS[typeOk].fields;
-
-          const parsed = BULK.parseAddressList(text, { max: ent.bulkMaxAddresses, detailKeys });
-          if (!parsed.rows.length) {
-            return sendJson(res, 400, {
-              error: "No usable addresses in that list.",
-              skipped: parsed.skipped, warnings: parsed.warnings,
-            });
-          }
-          // The form's per-property fields (size, asking price, NOI, cap rate,
-          // the type's details) apply to a ONE-address run only — they
-          // describe a property, and a list's rows bring their own through
-          // the upload's columns. Whitelisted twice: normalizeSubject to the
-          // type's keys, then sanitizeSubjectDetails for the enum values,
-          // exactly as /api/comps treats subjectDetails.
-          if (parsed.rows.length === 1 && subject && typeof subject === "object") {
-            const one = parsed.rows[0];
-            const s = BULK.normalizeSubject(subject, detailKeys);
-            if (s) one.subject = { ...(one.subject || {}), ...s };
-            const sz = Number(subject.sizeSqft);
-            if (sz > 0 && !one.size_sqft) one.size_sqft = Math.round(sz);
-          }
-          for (const r of parsed.rows) {
-            if (r.subject && r.subject.details) {
-              const clean = sanitizeSubjectDetails(typeOk, r.subject.details);
-              if (Object.keys(clean).length) r.subject.details = clean; else delete r.subject.details;
-              if (!Object.keys(r.subject).length) r.subject = null;
-            }
-          }
-
-          // One live job per member. Checked against the DATABASE, and a
-          // stalled one is reaped first so a deploy mid-run cannot lock
-          // somebody out of their own tool until the stall window expires.
-          const live = await reapStalledBulkJob(user.id, await activeBulkJob(user.id));
-          if (live && live.status === "running") {
-            return sendJson(res, 409, {
-              error: "A bulk run is already going. Wait for it to finish, or cancel it first.",
-              code: "job_running", job: bulkJobRow(live),
-            });
-          }
-
-          // The per-member daily ceiling. Checked BEFORE the job is created,
-          // so a refusal costs nothing and leaves nothing to clean up — and
-          // refusing the whole list rather than quietly running the part that
-          // fits, because a list silently shortened reads as a list fully
-          // valued. It says how many are left and when it resets, which is
-          // what makes it actionable rather than merely a wall.
-          //
-          // Fails OPEN on a read error: a member must not be locked out of a
-          // tool they pay for because one count query failed, and
-          // one-job-at-a-time plus the 50-address cap still bound the damage.
-          let usedToday = 0;
-          try {
-            usedToday = await bulkAddressesUsedToday(user.id, BULK_DAILY_ADDRESSES);
-          } catch (err) {
-            console.error("bulk daily count failed (allowing the run):", err.message);
-          }
-          const leftToday = Math.max(0, BULK_DAILY_ADDRESSES - usedToday);
-          if (parsed.rows.length > leftToday) {
-            return sendJson(res, 429, {
-              error: leftToday === 0
-                ? `You have valued ${BULK_DAILY_ADDRESSES} addresses today, which is the daily limit. It resets at midnight UTC.`
-                : `That list is ${parsed.rows.length} addresses and you have ${leftToday} left today (the daily limit is ${BULK_DAILY_ADDRESSES}). Trim the list, or come back after midnight UTC.`,
-              code: "daily_limit",
-              left_today: leftToday,
-              daily_limit: BULK_DAILY_ADDRESSES,
-            });
-          }
-
-          // Checked HERE, before a job exists, because callAnthropicOnce has
-          // no key guard of its own — /api/comps guards at the route and this
-          // is the second route that reaches it. Without this a keyless
-          // deployment would create a job and then fire fifty outbound
-          // requests carrying an empty key, one per address.
-          if (!providerApiKey()) {
-            return sendJson(res, 503, {
-              error: `Server is missing the ${PROVIDER.apiKeyEnv} environment variable.`,
-            });
-          }
-
-          const now = new Date().toISOString();
-          // tx_focus and subject (migration 051) are named ONLY when they
-          // carry a non-default value, so a default run still starts against
-          // a schema 051 has not reached; a run that USES them 400s at
-          // PostgREST into the 503 below until it has. Migrate first anyway.
-          const jobRows = await sbRequest("POST", "bulk_jobs", {
-            user_id: user.id, property_type: typeOk, months: monthsOk,
-            note: noteOk, label: labelOk || null,
-            ...(txOk !== "both" ? { tx_focus: txOk } : {}),
-            status: "running", total: parsed.rows.length, done_count: 0,
-            heartbeat_at: now, created_at: now,
-          }, { prefer: "return=representation" });
-          const job = jobRows && jobRows[0];
-          if (!job) return sendJson(res, 503, { error: "Could not start that run. Please try again." });
-
-          const itemRows = await sbRequest("POST", "bulk_job_items",
-            parsed.rows.map((r, i) => ({
-              job_id: job.id, user_id: user.id, position: i,
-              address: r.address, label: r.label, size_sqft: r.size_sqft,
-              ...(r.subject ? { subject: r.subject } : {}),
-              status: "queued", created_at: now,
-            })), { prefer: "return=representation" });
-          if (!Array.isArray(itemRows) || !itemRows.length) {
-            await patchBulkJob(user.id, job.id, { status: "failed", finished_at: new Date().toISOString() });
-            return sendJson(res, 503, { error: "Could not start that run. Please try again." });
-          }
-
-          // Sorted once, for both consumers: the worker needs a defined order
-          // and the page needs the rows in the order they were pasted.
-          // PostgREST returns an insert's rows in insertion order today; that
-          // is not something to depend on for a list somebody is reading.
-          const ordered = itemRows.slice().sort((a, b) => a.position - b.position);
-
-          logEvent("bulk_start", { prop_type: typeOk, source: parsed.header ? "upload" : "paste" });
-          // Fire and forget, deliberately: the run outlives this request by
-          // half an hour, so awaiting it would hold a socket open for the
-          // whole job and time out long before it finished. The member closes
-          // the tab; the rows land anyway.
-          runBulkJob(job, ordered, user, ent)
-            .catch((err) => console.error("bulk job crashed:", err.message));
-
-          const startedItems = ordered.map(bulkItemRow);
-          return sendJson(res, 200, {
-            job: bulkJobRow(job),
-            items: startedItems,
-            // So the bar opens with its estimate instead of waiting four
-            // seconds for the first poll to bring one.
-            progress: await bulkProgressFor(job, startedItems),
-            skipped: parsed.skipped, warnings: parsed.warnings,
-            duplicates: parsed.duplicates, truncated: parsed.truncated,
-          });
+          // The run itself is startBulkJob's (2026-12-03), shared with the
+          // Claude connector; every refusal below the ladder is its answer.
+          const out = await startBulkJob(user, ent, JSON.parse(body || "{}"));
+          return sendJson(res, out.status, out.body);
         } catch (err) {
           if (err instanceof SyntaxError) return sendJson(res, 400, { error: "Bad request." });
           console.error("bulk POST error:", err.message);

@@ -174,7 +174,10 @@ Also run the test suite once to see it pass:
 npm test
 ```
 
-It finishes in about ten seconds and runs a couple of thousand checks.
+It finishes in a minute or so and runs about five thousand checks. While
+you are working, `npm run test:changed` runs only the ones that have to do
+with the files you changed (usually a few seconds), and `npm run check` says
+in about a second whether anything is obviously broken.
 They cover the pure rule modules (entitlements, the comp gate, the vault,
 valuation math and so on) plus route-level wiring — but not the app as a
 whole, so green tests do not mean the product works; they mean those rules
@@ -233,7 +236,8 @@ cheap:
    { "date": "2026-08-05", "type": "fix", "title": "What you fixed" }
    ```
 5. **If you touch `entitlements.js`, `comp-gate.js`, or `stripe.js`, run
-   `npm test`.** It takes 0.1 seconds.
+   `npm test`.** It takes about a minute; `npm run test:changed` runs just
+   the suites for what you touched, in seconds.
 6. **Never commit secrets or personal data.** `.env`, `leads.jsonl`,
    `account-store.json` and similar files are deliberately excluded from
    git. If `git status` ever lists a file you did not expect, stop and ask

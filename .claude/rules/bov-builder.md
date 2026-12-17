@@ -207,3 +207,13 @@ and printed to PDF.
 or by link; pulling public comps in from a comp report the member ran; a comp map on
 the comparables page; a Word or PowerPoint copy; a market overview written
 from the market page's figures.
+
+## Reviewing value (2026-12-17)
+
+The builder shows the sales rates and their indications at the subject's
+size. List price warnings compare against the stated and sales ranges and
+never block printing. The income scenarios hold NOI fixed and shift the
+broker's rate by half a percentage point each way within the accepted
+range. Only the base case appears in the document. The summary and pricing
+drafts use the selected sales, income and stated figures at the time of
+the button press. Regenerate after edits to update the narrative.

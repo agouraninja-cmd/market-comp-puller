@@ -35,7 +35,8 @@ test("a search starts only from a press: one POST, in one function, behind three
   const calls = block.match(/runOwnerLookup\(/g) || [];
   assert.equal(calls.length, 4, "the declaration and three callers; a new caller is a new way to spend a lookup");
   assert.match(block, /getElementById\("ownerForm"\)\.addEventListener\("submit"[\s\S]*?runOwnerLookup\(/);
-  assert.match(fn("drawOwnerRecent"), /addEventListener\("click", \(\) => runOwnerLookup\(r\.address, r\.type, false\)\)/);
+  assert.match(fn("drawOwnerRecent"), /b.disabled = !r\.id/, "missing ids must not start a new search");
+  assert.match(fn("drawOwnerRecent"), /addEventListener\("click", \(\) => runOwnerLookup\(r\.address, r\.type, false, r\.id\)\)/);
   assert.match(fn("drawOwnerResult"), /addEventListener\("click", \(\) => runOwnerLookup\(out\.address, out\.type, true\)\)/);
   // Arriving with an address filled in runs nothing.
   for (const quiet of ["hmFindOwner", "takeOwnerAsk", "syncOwnerFind", "loadOwnerState"]) {
@@ -58,7 +59,7 @@ test("nothing a search returned reaches the page as markup, and a link must be h
 });
 
 test("the address rides the request body or sessionStorage, never a link", () => {
-  assert.match(fn("runOwnerLookup"), /body: JSON\.stringify\(\{ address, type: type \|\| "", fresh: fresh === true \}\)/);
+  assert.match(fn("runOwnerLookup"), /body: JSON\.stringify\(reopen !== null \? \{ reopen \} : \{ address, type: type \|\| "", fresh: fresh === true \}\)/);
   assert.doesNotMatch(block, /owner-lookup\?/, "no query string on the lookup");
   // The building sheet's door: a plain link to People, the address handed over out of band.
   assert.match(sheet, /<a class="bs-lnk" id="bsFindOwner" href="\/desk#people">Find the owner<\/a>/);

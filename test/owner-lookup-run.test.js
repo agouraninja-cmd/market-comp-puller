@@ -397,3 +397,40 @@ test("before migration 066 the two new features wait, and say so", async (t) => 
   // And nothing else is touched: the account still reads.
   assert.equal((await fetch(srv.base + "/api/account/me", as("u-maya"))).status, 200);
 });
+
+test("opening an older snapshot is private and never falls through to a new lookup", async (t) => {
+  const tables = baseTables();
+  const id = crypto.randomUUID();
+  tables.owner_lookups = [{ id, user_id: "u-maya", address: ADDRESS, found: true,
+    result: { owner: { name: "Earlier owner" } }, created_at: new Date(Date.now() - 120 * DAY).toISOString() }];
+  const { srv, provider } = await bootWith(t, { tables });
+  const old = await lookup(srv, "u-maya", { reopen: id });
+  assert.equal(old.status, 200);
+  assert.equal(old.body.cached, true);
+  assert.equal(old.body.result.owner.name, "Earlier owner");
+  assert.equal(old.body.allowance.used, 0);
+  assert.equal((await lookup(srv, "u-sam", { reopen: id, address: ADDRESS, fresh: true })).status, 404);
+  assert.equal((await lookup(srv, "u-maya", { reopen: "", address: ADDRESS })).status, 400);
+  assert.equal(provider.calls.length, 0);
+  assert.equal(tables.owner_lookups.length, 1);
+});
+
+test("without an owner, only sourced management or leasing contacts survive and only a unique published work email fills a gap", async (t) => {
+  const { srv, provider, site } = await bootWith(t);
+  const manager = { name: "Rosa Diaz", role: "Property manager", source_url: "https://summit.test/property" };
+  provider.state.answer = { owner: { name: "" }, people: [
+    manager, { ...manager, name: "Luis Lee" }, { ...manager, name: "Alex West" },
+    { ...manager, name: "No Source", source_url: "" }, { ...manager, name: "Unknown Owner", role: "Owner" },
+  ] };
+  PAGES["summit.test/property"] = "Rosa Diaz rdiaz@summit.test. Luis Lee llee@summit.test luis.lee@summit.test. Alex West awest@other.test";
+  t.after(() => { delete PAGES["summit.test/property"]; });
+  const r = await lookup(srv, "u-maya", { address: ADDRESS });
+  assert.equal(r.status, 200);
+  assert.deepEqual(site.hits, ["summit.test/property"]);
+  const people = r.body.result.people;
+  assert.deepEqual(people.map((p) => p.name), ["Rosa Diaz", "Luis Lee", "Alex West"]);
+  assert.deepEqual(people.map((p) => p.email), ["rdiaz@summit.test", "", ""]);
+  assert.equal(people[0].email_from_page, true);
+  assert.equal(people[0].email_check, "on_page");
+  assert.equal(r.body.result.owner, null);
+});

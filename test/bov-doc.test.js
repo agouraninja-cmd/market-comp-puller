@@ -263,12 +263,12 @@ test("the letterhead is the saved branding, else the credit identity, and a logo
 test("the two starting drafts are built from the draft's own facts", () => {
   const d = draftFor({ compIds: ["c1", "c2", "c3"], value: { low: "3,800,000", high: "4,200,000", list: "4,050,000" } });
   const s = B.starterSummary(d, BOOK);
-  assert.match(s, /based on 3 comparable industrial sales in and around Boise, ID that closed between Mar 2026 and Aug 2026, at \$85\.00 to \$93\.98 per SF, with a median of \$88\.00 per SF\./);
+  assert.match(s, /based on 3 comparable industrial sales in Boise, ID and Meridian, ID that closed between Mar 2026 and Aug 2026, at \$85\.00 to \$93\.98 per SF, with a median of \$88\.00 per SF\./);
   assert.match(s, /between \$3,800,000 and \$4,200,000 \(\$84\.44 to \$93\.33 per SF\)/);
   assert.match(s, /bringing it to market at \$4,050,000\./);
   assert.equal(B.starterSummary(B.blankDraft(), []), "", "a summary was written from nothing");
   assert.match(B.starterStrategy(d), /^We recommend listing the property at \$4,050,000\./);
-  assert.match(B.starterStrategy(B.blankDraft()), /^We recommend pricing the property inside the range/);
+  assert.match(B.starterStrategy(B.blankDraft()), /^We recommend setting a list price after reviewing/);
   assert.equal(B.fileName(d), "BOV-8400-W-Fairview-Ave");
   assert.equal(B.fileName(B.blankDraft()), "BOV");
 });
@@ -293,4 +293,35 @@ test("the file makes no request and keeps nothing (rule 5)", () => {
   for (const word of ["fetch(", "XMLHttpRequest", "sendBeacon", "localStorage", "sessionStorage", "document.cookie", "require("]) {
     assert.ok(!src.includes(word), "bov-doc.js uses " + word);
   }
+});
+
+test("cap sensitivity uses a fixed NOI and only the selected cap prints", () => {
+  const d = draftFor({ income: { noi: "270000", cap: "6.75%" } });
+  assert.deepEqual(B.incomeScenarios(d), [
+    { cap: 6.25, value: 4325000, base: false },
+    { cap: 6.75, value: 4000000, base: true },
+    { cap: 7.25, value: 3725000, base: false },
+  ]);
+  assert.match(doc(d), /6\.75%/);
+  assert.doesNotMatch(doc(d), /6\.25%|7\.25%/);
+  d.income.cap = "0.5";
+  assert.deepEqual(B.incomeScenarios(d).map((r) => r.cap), [0.5, 1]);
+  d.income.cap = "30";
+  assert.deepEqual(B.incomeScenarios(d).map((r) => r.cap), [29.5, 30]);
+  d.income.cap = "bad";
+  assert.deepEqual(B.incomeScenarios(d), []);
+});
+
+test("draft pricing describes the actual gap and makes no claim about absent sales or timing", () => {
+  const d = draftFor({ compIds: ["c1", "c2", "c3"], value: { low: "3800000", high: "4200000", list: "4500000" } });
+  const sug = B.suggestValue(B.saleBasis(BOOK, "Industrial"), B.subjectSize(d));
+  assert.match(B.pricingNotes(B.opinion(d), sug).join(" "), /\$300,000 above your range.*above the comparable sales range/);
+  assert.match(B.starterStrategy(d, BOOK), /\$550,000 above/);
+  d.value.list = "3600000";
+  assert.match(B.starterStrategy(d, BOOK), /\$350,000 below/);
+  d.compIds = ["c5"];
+  d.income = { noi: "270000", cap: "6.75" };
+  assert.match(B.starterSummary(d, BOOK), /6\.75% cap rate.*\$4,000,000/);
+  assert.doesNotMatch(B.starterSummary(d, BOOK), /sales/);
+  assert.doesNotMatch(B.starterStrategy(d, BOOK), /median|inside the range|90 to 120/);
 });

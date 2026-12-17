@@ -2490,6 +2490,14 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
     #hmPanePeople .ct-scope.hidden { display: none; }
     #hmPanePeople .ct-scope button { padding: 4px 10px; border: 0; border-radius: var(--r-md); background: none; font-size: var(--text-small); font-weight: 500; color: var(--ink-2); cursor: pointer; }
     #hmPanePeople .ct-scope button[aria-pressed="true"] { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--line); }
+    #hmPanePeople .ct-search { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+    #hmPanePeople .ct-search.hidden { display: none; }
+    #hmPanePeople .ct-search input { min-width: 0; flex: 1; }
+    #hmPanePeople .ct-search button { white-space: nowrap; }
+    #hmPanePeople .of-detail { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 5px; }
+    #hmPanePeople .of-detail span { min-width: 0; }
+    #hmPanePeople .of-detail button { margin-left: auto; }
+    #hmPanePeople .of-h, #hmPanePeople .of-p { overflow-wrap: anywhere; }
     #hmPanePeople .of { margin-top: 22px; }
     #hmPanePeople .of > .dk-rule { align-items: baseline; padding: 16px 0 0; border-bottom: 0; border-top: 1px solid var(--line); }
     #hmPanePeople .of > .dk-rule .rd-lab { font-family: inherit; font-size: var(--text-small); font-weight: 600; line-height: 1.3847; letter-spacing: 0; text-transform: none; color: var(--ink-2); }
@@ -3974,6 +3982,12 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
                 <p id="contactMsg" class="hidden dk-msg"></p>
                 <p id="contactsTruncated" class="hidden dk-copy">Showing the most recent 2,000 contacts. Older ones are not in this list.</p>
 
+                <div id="contactSearchTools" class="ct-search hidden">
+                  <input id="contactSearch" type="search" aria-label="Search contacts by name, company, phone, email or notes" autocomplete="off"
+                    placeholder="Search contacts" class="rounded-lg border border-edge px-3 py-2 text-sm focus:ring-2 focus:ring-red focus:border-red outline-none" />
+                  <button type="button" id="contactFindOwner" class="dk-toggle">Find an owner</button>
+                </div>
+                <p id="contactMatches" class="hidden dk-copy" role="status"></p>
                 <div id="contactRows" class="mt-1"></div>
                 <div id="contactsEmpty" class="hidden dk-ghost"><div class="dk-ghost-rows" aria-hidden="true"></div><div class="dk-ghost-cta"><div class="dk-ghost-card"><span class="dk-gico dk-tone-ink"><svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="7" r="2.6"/><path d="M2.8 16c.5-2.7 2.4-4.2 4.7-4.2s4.2 1.5 4.7 4.2"/><circle cx="13.6" cy="7.6" r="2"/><path d="M13.4 11.8c1.9.1 3.4 1.4 3.8 3.6"/></svg></span><span class="dk-gtxt"><span class="dk-gt">No contacts yet</span><span class="dk-gx">Use Add or import above to type one in, or bring a spreadsheet — Excel (.xlsx) or CSV — with a name column.</span></span></div></div></div>
 
@@ -3985,7 +3999,7 @@ if(t==="dark")document.documentElement.setAttribute("data-theme","dark");}catch(
                     <span class="rd-lab">Find a property's owner</span>
                     <span id="ownerLeft" class="dk-note"></span>
                   </div>
-                  <p class="dk-copy">For commercial property. One search reads the county's record and the owner's own pages, and you choose who to save.</p>
+                  <p class="dk-copy">Search public records and business pages for commercial owners and managers. A new search uses one lookup.</p>
                   <form id="ownerForm" class="hidden mt-3 flex flex-wrap items-end gap-2">
                     <label class="flex-1 min-w-[10rem]">
                       <span class="rd-lab">Property address</span>
@@ -18792,8 +18806,14 @@ async function renderMyDesk() {
     };
     hmRows.filter((r) => hit([r.address, r.type, HOMEMAP.stageLabel(r.stage)].join(" "))).slice(0, 5).forEach((r) =>
       add(HOMEMAP.street(r.address), [HOMEMAP.place(r.address), HOMEMAP.stageLabel(r.stage)].filter(Boolean).join(" · "), () => { setHomeTab("properties"); hmSelect(r.key, {}); }));
-    (Array.isArray(firmContacts) ? firmContacts : []).filter((c) => hit([c.name, c.company, c.email].join(" "))).slice(0, 3).forEach((c) =>
-      add(c.name, ["Contact", c.company].filter(Boolean).join(" · "), () => setHomeTab("people")));
+    matchingContacts(firmContacts, q).slice(0, 3).forEach((c) =>
+      add(c.name, ["Contact", c.company].filter(Boolean).join(" · "), () => {
+        setHomeTab("people");
+        const input = document.getElementById("contactSearch");
+        input.value = c.email || c.name;
+        drawContactRows(myFirm(), contactsWhich(myFirm()));
+        input.focus();
+      }));
     (Array.isArray(hmPermits) ? hmPermits : []).filter((p) => hit([p.street, p.city, p.type, p.what, p.number].join(" "))).slice(0, 3).forEach((p) =>
       add(p.street, ["Permit", p.type, HOMEMAP.shortDate(p.filed)].filter(Boolean).join(" · "), () => {
         if (!hmLayerOn("permits")) hmSetView("permits");
@@ -19319,7 +19339,75 @@ async function renderMyDesk() {
     return row;
   }
 
+  // Filter the selected list locally, before the eight-row fold. A phone
+  // search works across punctuation and a property can match the saved notes.
+  function matchingContacts(rows, query) {
+    const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    if (!terms.length) return rows;
+    return rows.filter((c) => {
+      const hay = [c.name, c.company, c.email, c.notes, c.phone].join(" ").toLowerCase();
+      const digits = (c.phone || "").replace(/\D/g, "");
+      return terms.every((t) => hay.includes(t) ||
+        (/^[\d()+.-]+$/.test(t) && /\d/.test(t) && digits.includes(t.replace(/\D/g, ""))));
+    });
+  }
+
+  function drawContactRows(firm, which) {
+    const query = document.getElementById("contactSearch").value.trim();
+    const rows = matchingContacts(firmContacts, query);
+    const matches = document.getElementById("contactMatches");
+    matches.classList.toggle("hidden", !query);
+    matches.textContent = !query ? "" : rows.length ? rows.length + " of " + firmContacts.length + " shown" : "No matches. Try another name, number or property.";
+    const wrap = document.getElementById("contactRows");
+    wrap.innerHTML = "";
+    // The overflow rule (2026-09-02): at most COLLAPSE_AT rows flat, the rest
+    // behind "Show N more". This was the one firm section with no cap —
+    // Buildings shows eight and sends the rest to /buildings, Conversations
+    // five, the shelf grows a filter at six — so an imported spreadsheet put
+    // every row on the front page, up to 2,000, with Membership, Sharing,
+    // Broker, Account and the search chamber below all of them. It is
+    // renderHistory's fold rather than /buildings' subpage because there is
+    // no /firm/contacts page yet, and /contacts is the owner's ADMIN_KEY
+    // rolodex that migration 007 says must never meet this list.
+    const collapse = rows.length > COLLAPSE_AT;
+    const head = document.createElement("div");
+    (collapse ? rows.slice(0, COLLAPSE_AT) : rows).forEach((c) => head.appendChild(contactRow(c, firm, which)));
+    wrap.appendChild(head);
+    if (!collapse) return;
+    const more = document.createElement("details");
+    more.id = "contactsMore";
+    more.open = contactsExpanded;   // a re-render must not collapse it again
+    more.addEventListener("toggle", () => {
+      contactsExpanded = more.open;
+      if (more.open) fillRest();
+    });
+    const summary = document.createElement("summary");
+    summary.className = "dk-more";
+    summary.textContent = `Show ${rows.length - COLLAPSE_AT} more`;
+    const rest = document.createElement("div");
+    // Avoid building thousands of hidden rows on every keystroke.
+    function fillRest() {
+      if (rest.children.length) return;
+      rows.slice(COLLAPSE_AT).forEach((c) => rest.appendChild(contactRow(c, firm, which)));
+    }
+    if (!query || more.open) fillRest();
+    more.appendChild(summary);
+    more.appendChild(rest);
+    wrap.appendChild(more);
+  }
+
+  document.getElementById("contactSearch").addEventListener("input", () => {
+    const firm = myFirm();
+    drawContactRows(firm, contactsWhich(firm));
+  });
+  document.getElementById("contactFindOwner").addEventListener("click", () => {
+    document.getElementById("ownerFind").scrollIntoView({ block: "start" });
+    document.getElementById("ownerAddress").focus();
+  });
+
+  let contactsRead = 0;
   async function renderContacts() {
+    const read = ++contactsRead;
     const box = document.getElementById("deskContacts");
     // currentUser first, then the cached membership — readFirmBuildings' rule:
     // a failed /api/org read leaves the LAST firm in memory, and the one
@@ -19335,6 +19423,7 @@ async function renderMyDesk() {
       const res = await bootFetch(contactsUrl(firm, which));
       if (res.ok) data = await res.json();
     } catch (_) { /* handled below */ }
+    if (read !== contactsRead || !currentUser) return;
     // A failed read hides the panel rather than rendering an empty list — the
     // shelf's rule, and the reason is the same one: "no contacts" and "we
     // could not reach the database" must never look identical, because the
@@ -19359,36 +19448,10 @@ async function renderMyDesk() {
     document.getElementById("contactsTruncated").classList.toggle("hidden", !data.truncated);
     document.getElementById("contactsEmpty").classList.toggle("hidden", rows.length > 0);
 
-    const wrap = document.getElementById("contactRows");
-    wrap.innerHTML = "";
-    // The overflow rule (2026-09-02): at most COLLAPSE_AT rows flat, the rest
-    // behind "Show N more". This was the one firm section with no cap —
-    // Buildings shows eight and sends the rest to /buildings, Conversations
-    // five, the shelf grows a filter at six — so an imported spreadsheet put
-    // every row on the front page, up to 2,000, with Membership, Sharing,
-    // Broker, Account and the search chamber below all of them. It is
-    // renderHistory's fold rather than /buildings' subpage because there is
-    // no /firm/contacts page yet, and /contacts is the owner's ADMIN_KEY
-    // rolodex that migration 007 says must never meet this list.
-    const collapse = rows.length > COLLAPSE_AT;
-    const head = document.createElement("div");
-    (collapse ? rows.slice(0, COLLAPSE_AT) : rows).forEach((c) => head.appendChild(contactRow(c, firm, which)));
-    wrap.appendChild(head);
-    // The owner lookup under the list (its own code, below) follows the plan.
+    if (!rows.length) document.getElementById("contactSearch").value = "";
+    document.getElementById("contactSearchTools").classList.toggle("hidden", !rows.length);
+    drawContactRows(firm, which);
     if (typeof syncOwnerFind === "function") syncOwnerFind();
-    if (!collapse) return;
-    const more = document.createElement("details");
-    more.id = "contactsMore";
-    more.open = contactsExpanded;   // a re-render must not collapse it again
-    more.addEventListener("toggle", () => { contactsExpanded = more.open; });
-    const summary = document.createElement("summary");
-    summary.className = "dk-more";
-    summary.textContent = `Show ${rows.length - COLLAPSE_AT} more`;
-    const rest = document.createElement("div");
-    rows.slice(COLLAPSE_AT).forEach((c) => rest.appendChild(contactRow(c, firm, which)));
-    more.appendChild(summary);
-    more.appendChild(rest);
-    wrap.appendChild(more);
   }
 
   // The switch between the two lists. The member's own list needs migration
@@ -19400,6 +19463,11 @@ async function renderMyDesk() {
     const want = b.dataset.scope === "own" ? "own" : "firm";
     if (want === contactsWhich(myFirm())) return;
     contactsScope = want;
+    // Do not allow a save to a new destination under the old list's label.
+    document.querySelectorAll("#ownerResult [data-owner-save]").forEach((btn) => { btn.disabled = true; });
+    document.getElementById("contactSearch").value = "";
+    firmContacts = [];
+    document.getElementById("contactRows").textContent = "";
     contactsExpanded = false;
     contactsMsg("");
     await renderContacts();
@@ -19420,7 +19488,7 @@ async function renderMyDesk() {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     });
     const out = await res.json().catch(() => ({}));
-    if (!res.ok && out.error) throw new Error(out.error);
+    if (!res.ok) throw new Error(out.error || "The contact could not be saved.");
     return out;
   }
 
@@ -19510,7 +19578,20 @@ async function renderMyDesk() {
   //   - Nothing is saved as a contact on its own. Save is one person, pressed.
   //   - The address rides the POST's body, never an address in the bar.
   const ownerState = { asked: false, on: false, allowance: null, recent: [] };
-  let ownerBusy = false;
+  let ownerBusy = false, ownerSession = 0;
+  function syncOwnerSaves() {
+    const which = contactsWhich(myFirm());
+    document.querySelectorAll("#ownerResult [data-owner-save]").forEach((btn) => {
+      const saved = btn.dataset.email
+        ? firmContacts.some((c) => (c.email || "").toLowerCase() === btn.dataset.email)
+        : firmContacts.some((c) => c.source === "lookup" && !c.email &&
+          c.name === btn.dataset.name && c.phone === btn.dataset.phone && c.notes === btn.dataset.notes);
+      btn.disabled = !!saved || !!btn.dataset.saving;
+      btn.dataset.scope = which;
+      btn.textContent = saved ? (which === "firm" ? "In the firm’s contacts" : "In your contacts")
+        : which === "firm" ? "Save to the firm's contacts" : "Save to your contacts";
+    });
+  }
   function ownerMsg(text, bad) {
     const el = document.getElementById("ownerMsg");
     el.textContent = text || "";
@@ -19554,6 +19635,7 @@ async function renderMyDesk() {
     if (!box) return;
     box.classList.toggle("hidden", !currentUser);
     if (!currentUser) return;
+    syncOwnerSaves();
     const can = hmCanVault();
     document.getElementById("ownerForm").classList.toggle("hidden", !can || (ownerState.asked && !ownerState.on));
     document.getElementById("ownerPro").classList.toggle("hidden", can);
@@ -19597,21 +19679,24 @@ async function renderMyDesk() {
     box.classList.toggle("hidden", !rows.length);
     if (!rows.length) return;
     box.append(ownerEl("small", null, "Looked up before. Opening one again uses no lookup."));
-    rows.slice(0, 8).forEach((r) => {
+    rows.forEach((r) => {
       const b = ownerEl("button", null, r.address);
       b.type = "button";
       b.append(ownerEl("i", null, " · " + [r.owner || (r.found ? "" : "nothing found"), ownerDay(r.lookedUpAt)].filter(Boolean).join(" · ")));
-      b.addEventListener("click", () => runOwnerLookup(r.address, r.type, false));
+      b.disabled = !r.id;
+      b.addEventListener("click", () => runOwnerLookup(r.address, r.type, false, r.id));
       box.append(b);
     });
   }
   function loadOwnerState() {
     if (ownerState.asked || !currentUser || !hmCanVault()) return;
     ownerState.asked = true;
+    const session = ownerSession;
     hmWhenShown(async () => {
       try {
         const res = await fetch("/api/owner-lookup");
         const out = await res.json().catch(() => ({}));
+        if (session !== ownerSession || ownerState.on) return;
         if (!res.ok) {
           // Off, or migration 066 has not run: say so and put the form away.
           ownerState.on = false;
@@ -19626,6 +19711,7 @@ async function renderMyDesk() {
         drawOwnerAllowance();
         drawOwnerRecent();
       } catch (_) {
+        if (session !== ownerSession) return;
         // A failed read is not "no lookups": the next visit asks again.
         ownerState.asked = false;
       }
@@ -19636,6 +19722,14 @@ async function renderMyDesk() {
   function resetOwnerFind() {
     ownerState.asked = false; ownerState.on = false; ownerState.allowance = null; ownerState.recent = [];
     contactsScope = "";
+    contactsRead++;
+    firmContacts = [];
+    document.getElementById("contactSearch").value = "";
+    ownerSession++;
+    ownerType = "";
+    ownerBusy = false;
+    document.getElementById("ownerGo").disabled = false;
+    document.getElementById("ownerGo").textContent = "Find the owner";
     ["ownerResult", "ownerRecent"].forEach((id) => { const el = document.getElementById(id); el.textContent = ""; el.classList.add("hidden"); });
     document.getElementById("ownerFind").classList.add("hidden");
     document.getElementById("ownerAddress").value = "";
@@ -19664,36 +19758,49 @@ async function renderMyDesk() {
   // A typed address forgets the type the door handed over with the last one.
   document.getElementById("ownerAddress").addEventListener("input", (e) => { if (e.isTrusted !== false) ownerType = ""; });
 
-  async function runOwnerLookup(address, type, fresh) {
+  async function runOwnerLookup(address, type, fresh, reopen = null) {
+    const session = ownerSession;
     if (ownerBusy) return;
     address = String(address || "").trim();
     if (!address) return ownerMsg("Type the property's address.", true);
     ownerBusy = true;
     const go = document.getElementById("ownerGo");
     go.disabled = true;
-    go.textContent = "Searching...";
-    ownerMsg("Reading public records. This takes about a minute.");
+    go.textContent = reopen ? "Opening…" : "Searching…";
+    ownerMsg(reopen ? "Opening saved lookup…" : "Reading public records. This takes about a minute.");
+    const input = document.getElementById("ownerAddress");
+    input.value = address;
+    ownerType = type || "";
+    document.getElementById("ownerResult").classList.add("hidden");
     try {
       const res = await fetch("/api/owner-lookup", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ address, type: type || "", fresh: fresh === true }),
+        body: JSON.stringify(reopen !== null ? { reopen } : { address, type: type || "", fresh: fresh === true }),
       });
       const out = await res.json().catch(() => ({}));
+      if (session !== ownerSession) return;
       if (out.allowance) { ownerState.allowance = out.allowance; drawOwnerAllowance(); }
       if (!res.ok) return ownerMsg(out.error || "That didn't go through.", true);
       ownerMsg("");
+      ownerState.on = true;
       drawOwnerResult(out);
+      if (reopen) {
+        document.getElementById("ownerResult").scrollIntoView({ block: "nearest" });
+        return;
+      }
       // The history is the member's own rows: this one leads it now.
       ownerState.recent = [{ id: out.id, address: out.address, type: out.type, found: out.found,
         owner: (out.result && out.result.owner && out.result.owner.name) || "", lookedUpAt: out.lookedUpAt }]
-        .concat((ownerState.recent || []).filter((r) => r.address !== out.address));
+        .concat((ownerState.recent || []).filter((r) => r.id !== out.id)).slice(0, 20);
       drawOwnerRecent();
     } catch (_) {
-      ownerMsg("That didn't go through. Nothing was counted against your lookups unless a result shows.", true);
+      if (session === ownerSession) ownerMsg(reopen ? "Couldn’t open that result. No lookup was used." : "Connection lost. Check your recent lookups before retrying.", true);
     } finally {
-      ownerBusy = false;
-      go.disabled = false;
-      go.textContent = "Find the owner";
+      if (session === ownerSession) {
+        ownerBusy = false;
+        go.disabled = false;
+        go.textContent = "Find the owner";
+      }
     }
   }
   document.getElementById("ownerForm").addEventListener("submit", (e) => {
@@ -19705,23 +19812,48 @@ async function renderMyDesk() {
   // the contacts' own typed add. The name is the person's, else the company.
   async function saveOwnerContact(p, out, btn) {
     const owner = (out.result && out.result.owner) || {};
+    const which = contactsWhich(myFirm());
+    if (btn.dataset.scope !== which) return;
+    const session = ownerSession;
+    btn.dataset.saving = "1";
     btn.disabled = true;
     try {
       const done = await postContacts({
         name: p.name || p.company || owner.name || "",
         email: p.email || "", phone: p.phone || "",
         company: p.name ? (p.company || owner.name || "") : "",
-        notes: [p.role, out.address].filter(Boolean).join(" · "),
+        notes: btn.dataset.notes,
         source: "lookup", source_url: p.source_url || owner.record_url || "",
       });
+      if (session !== ownerSession) return;
       if (!done) throw new Error("Please sign in again.");
       if (done.errors && done.errors.length) throw new Error(done.errors.join("; "));
-      btn.textContent = done.duplicates ? "Already on the list" : "Saved";
       await renderContacts();
     } catch (err) {
-      btn.disabled = false;
-      ownerMsg(err.message || "That contact couldn't be saved.", true);
+      if (session === ownerSession) ownerMsg(err.message || "That contact couldn't be saved.", true);
+    } finally {
+      delete btn.dataset.saving;
+      if (session === ownerSession) syncOwnerSaves();
     }
+  }
+
+  function ownerDetail(p, field) {
+    const line = ownerEl("div", "of-detail");
+    const value = ownerEl("span", null, p[field]);
+    const tag = ownerCheckTag(p[field + "_check"]);
+    if (tag) value.append(tag);
+    line.append(value);
+    if (navigator.clipboard && p[field + "_check"] === "on_page") {
+      const copy = ownerEl("button", "dk-toggle", "Copy");
+      copy.type = "button";
+      copy.setAttribute("aria-label", "Copy " + field + " for " + (p.name || p.company));
+      copy.addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(p[field]); copy.textContent = "Copied"; }
+        catch (_) { copy.textContent = "Select to copy"; }
+      });
+      line.append(copy);
+    }
+    return line;
   }
 
   function drawOwnerResult(out) {
@@ -19736,7 +19868,7 @@ async function renderMyDesk() {
       ? `Looked up ${ownerDay(out.lookedUpAt)}. Opened again, so no lookup was used.`
       : `Looked up ${ownerDay(out.lookedUpAt)}.`));
     if (out.cached) {
-      const again = ownerEl("button", "dk-toggle", "Look again");
+      const again = ownerEl("button", "dk-toggle", "Look again · 1 lookup");
       again.type = "button";
       again.title = "Runs a new search and uses one lookup";
       again.addEventListener("click", () => runOwnerLookup(out.address, out.type, true));
@@ -19765,19 +19897,32 @@ async function renderMyDesk() {
       }
       box.append(own);
     } else {
-      box.append(ownerEl("p", "of-sub", "No owner of record was found for that address."));
+      box.append(ownerEl("p", "of-sub", "No owner of record was found for that address." +
+        ((r.people || []).length ? " The contacts below may manage or lease the property. Ownership is unconfirmed." : "")));
     }
-    const which = contactsWhich(myFirm());
-    (r.people || []).forEach((p) => {
+    // Count demonstrated details, not people whose identities we verified.
+    const score = (p) => [p.email_check, p.phone_check].filter((v) => v === "on_page").length;
+    const people = (r.people || []).slice().sort((a, b) => score(b) - score(a));
+    if (people.length) {
+      const n = people.filter(score).length;
+      box.append(ownerEl("p", "of-sub", "Phone or email found on the source page for " + n + " of " + people.length + (people.length === 1 ? " contact." : " contacts.")));
+    }
+    people.forEach((p) => {
       const row = ownerEl("div", "of-p");
       row.append(ownerEl("b", null, p.name || p.company));
       const sub = [p.role, p.name ? p.company : ""].filter(Boolean).join(" · ");
       if (sub) row.append(ownerEl("span", null, sub));
-      if (p.phone) { const s = ownerEl("span", null, p.phone); const t = ownerCheckTag(p.phone_check); if (t) s.append(t); row.append(s); }
-      if (p.email) { const s = ownerEl("span", null, p.email); const t = ownerCheckTag(p.email_check); if (t) s.append(t); row.append(s); }
-      if (!p.phone && !p.email) row.append(ownerEl("span", null, "No business phone or email was published for them."));
+      if (p.phone) row.append(ownerDetail(p, "phone"));
+      if (p.email) row.append(ownerDetail(p, "email"));
+      if (p.email_from_page) row.append(ownerEl("small", "of-sub", "Email matched by name on the business page. Check the source before use."));
+      if (!p.phone && !p.email) row.append(ownerEl("span", null, "No business phone or email found."));
       const acts = ownerEl("div", "of-acts");
-      const save = ownerEl("button", "hm-btn", which === "firm" ? "Save to the firm's contacts" : "Save to your contacts");
+      const save = ownerEl("button", "hm-btn");
+      save.dataset.ownerSave = "1";
+      save.dataset.email = (p.email || "").toLowerCase();
+      save.dataset.name = p.name || p.company || "";
+      save.dataset.phone = p.phone || "";
+      save.dataset.notes = [p.role, out.address].filter(Boolean).join(" · ");
       save.type = "button";
       save.addEventListener("click", () => saveOwnerContact(p, out, save));
       acts.append(save);
@@ -19786,6 +19931,7 @@ async function renderMyDesk() {
       row.append(acts);
       box.append(row);
     });
+    syncOwnerSaves();
     if (r.owner && !(r.people || []).length) box.append(ownerEl("p", "of-sub", "No contact for the owner was found on a public record or on a page of their own."));
     if (r.note) box.append(ownerEl("p", "of-sub", r.note));
     if (out.useNote) box.append(ownerEl("p", "of-legal", out.useNote));

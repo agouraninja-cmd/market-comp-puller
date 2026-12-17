@@ -192,3 +192,18 @@ reopening, failures cost nothing, the caps, the off switch, a member's own
 contacts and their privacy, an unrun 066), `test/org-contacts.test.js` (the
 phone and the source), `test/org-run.test.js` (the firm's routes with and
 without 066), `test/org-desk.test.js` (the two lists on Home).
+
+## Contact search and history (2026-12-17)
+
+- Home and People search the selected list locally, including phone digits
+  and saved notes. The result's Save label follows the selected list. Only
+  details found on the cited page have a Copy button. This checks whether
+  the page shows a detail. It does not prove identity or ownership.
+- When the ownership record is unavailable, only a management or leasing
+  role with a source can be shown. A named person's cited page may supply
+  a missing work email through the BOV desk's unique name match, with
+  matching host and a visible note. No extra provider search runs.
+- The 90-day limit applies to matching a typed address. A history click
+  now POSTs only `{ reopen: id }`, reading that member's exact snapshot
+  regardless of age, with no fallback to search. A refresh still uses
+  `fresh: true` and costs one lookup.

@@ -209,6 +209,19 @@
     setText($("bbmSizeLab"), land ? "Size (acres)" : "Size (SF)");
   }
 
+  function figure(box, label, value, note, highlight) {
+    var cell = document.createElement("div");
+    if (highlight) cell.className = "bb-base";
+    var title = document.createElement("span"), amount = document.createElement("b");
+    setText(title, label); setText(amount, value);
+    cell.appendChild(title); cell.appendChild(amount);
+    if (note) {
+      var sub = document.createElement("span");
+      setText(sub, note); cell.appendChild(sub);
+    }
+    box.appendChild(cell);
+  }
+
   function renderValue() {
     var chosen = B.chosenComps(draft, comps);
     var basis = B.saleBasis(chosen, draft.subject.type), size = B.subjectSize(draft);
@@ -217,22 +230,26 @@
     show(box, !!basis.n);
     if (basis.n) {
       var land = basis.unit === "acre";
-      var text = "Your " + basis.n + " comparable " + draft.subject.type.toLowerCase() + " sale" + (basis.n === 1 ? "" : "s") +
-        (basis.n === 1 || basis.low === basis.high ? " sold at " + B.fmtRate(basis.median, basis.unit)
-          : " sold at " + B.fmtRateShort(basis.low, basis.unit) + " to " + B.fmtRateShort(basis.high, basis.unit) + ", median " + B.fmtRateShort(basis.median, basis.unit)) + ".";
-      if (sug) {
-        text += " On " + (land ? B.fmtNum(size, 2) + " acres" : B.fmtNum(size) + " SF") + " that is " +
-          (sug.single ? B.fmtMoney(sug.likely) : B.fmtMoney(sug.low) + " to " + B.fmtMoney(sug.high) + ", " + B.fmtMoney(sug.likely) + " at the median") + ".";
-      } else {
-        text += " Enter the property’s " + (land ? "acreage" : "size") + " to see what that comes to.";
-      }
+      var text = basis.n + " comparable " + draft.subject.type.toLowerCase() + " sale" + (basis.n === 1 ? "" : "s");
+      text += size ? " · " + (land ? B.fmtNum(size, 2) + " acres" : B.fmtNum(size) + " SF")
+        : ". Enter the property’s " + (land ? "acreage" : "size") + " to see values.";
       setText($("bbSuggestText"), text);
+      var grid = $("bbSaleFigures");
+      grid.textContent = "";
+      var keys = basis.low === basis.high ? ["median"] : ["low", "median", "high"];
+      keys.forEach(function (key) {
+        var rate = B.fmtRateShort(basis[key], basis.unit);
+        var label = keys.length === 1 ? "Sale rate" : { low: "Low", median: "Median", high: "High" }[key];
+        figure(grid, label, sug ? B.fmtMoney(sug[key === "median" ? "likely" : key]) : rate, sug ? rate : "", key === "median");
+      });
       show($("bbUse"), !!sug);
     }
     var op = B.opinion(draft), errs = op.errors;
     ["low", "high", "list"].forEach(function (k) {
       $(k === "low" ? "bbLow" : k === "high" ? "bbHigh" : "bbList").className = errs[k] ? "bad" : "";
     });
+    var notes = B.pricingNotes(op, sug);
+    setText($("bbPricingNotes"), notes.join(" ")); show($("bbPricingNotes"), !!notes.length);
     var first = errs.low || errs.high || errs.list || "";
     setText($("bbValErr"), first); show($("bbValErr"), !!first);
 
@@ -240,8 +257,13 @@
     $("bbNoi").className = noi.ok ? "" : "bad"; $("bbCap").className = cap.ok ? "" : "bad";
     var ierr = (!noi.ok && noi.error) || (!cap.ok && cap.error) || "";
     setText($("bbIncErr"), ierr); show($("bbIncErr"), !!ierr);
-    setText($("bbIncomeOut"), inc ? B.fmtMoney(inc.noi) + " a year at a " + inc.cap + "% cap rate indicates " + B.fmtMoney(inc.value) + ". It prints under the comparables."
-      : "Your figures are on this page and the document. They are sent nowhere unless you save the BOV to your account.");
+    var scenarios = $("bbScenarios");
+    scenarios.textContent = ""; show(scenarios, !!inc);
+    B.incomeScenarios(draft).forEach(function (row) {
+      figure(scenarios, row.cap + "% cap", B.fmtMoney(row.value), row.base ? "Your rate" : row.cap < inc.cap ? "−0.50 pt" : "+0.50 pt", row.base);
+    });
+    setText($("bbIncomeOut"), inc ? "The BOV shows your " + inc.cap + "% rate, the annual income and the indicated value. The other scenarios stay here."
+      : "Enter both figures to compare values half a percentage point either side of your cap rate. Only your chosen rate prints.");
 
     var s = draft.subject, perr = "";
     var sz = B.number(B.isLandType(s.type) ? s.acres : s.size), yr = B.year(s.year);
@@ -388,7 +410,7 @@
     draft.text[key] = text; $(boxId).value = text; changed();
   }
   $("bbSummaryDraft").addEventListener("click", function () { starter("bbSummary", "summary", function () { return B.starterSummary(draft, comps); }); });
-  $("bbStrategyDraft").addEventListener("click", function () { starter("bbStrategy", "strategy", function () { return B.starterStrategy(draft); }); });
+  $("bbStrategyDraft").addEventListener("click", function () { starter("bbStrategy", "strategy", function () { return B.starterStrategy(draft, comps); }); });
 
   $("bbAccents").addEventListener("click", function (e) {
     var t = e.target; while (t && t !== this && !(t.getAttribute && t.getAttribute("data-accent"))) t = t.parentNode;

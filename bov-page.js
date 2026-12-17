@@ -147,8 +147,9 @@ function renderBovBody(boot) {
       <section class="bb-card" aria-labelledby="bbH4">
         <h2 id="bbH4"><span class="bb-n">4</span>Your opinion of value</h2>
         <div class="bb-suggest" id="bbSuggest" hidden>
-          <p id="bbSuggestText"></p>
-          <button type="button" class="btn ghost sm" id="bbUse">Use this range</button>
+          <div class="bb-suggest-head"><p id="bbSuggestText"></p>
+          <button type="button" class="btn ghost sm" id="bbUse">Use this range</button></div>
+          <div class="bb-figures" id="bbSaleFigures"></div>
         </div>
         <div class="bb-row">
           <label class="bb-f"><span>Low</span><input id="bbLow" type="text" inputmode="decimal" autocomplete="off" placeholder="3,600,000"/></label>
@@ -156,6 +157,7 @@ function renderBovBody(boot) {
           <label class="bb-f"><span>List price</span><input id="bbList" type="text" inputmode="decimal" autocomplete="off" placeholder="3,950,000"/></label>
         </div>
         <p class="bb-err" id="bbValErr" hidden></p>
+        <p class="bb-caution" id="bbPricingNotes" role="status" hidden></p>
         <p class="bb-note">The value on the document is the one you type. It is your opinion, on your letterhead.</p>
         <details class="bb-fold" id="bbIncomeBox">
           <summary>+ Add an income cross-check</summary>
@@ -163,6 +165,7 @@ function renderBovBody(boot) {
             <label class="bb-f"><span>Net operating income (a year)</span><input id="bbNoi" type="text" inputmode="decimal" autocomplete="off" placeholder="285,000"/></label>
             <label class="bb-f"><span>Cap rate (%)</span><input id="bbCap" type="text" inputmode="decimal" autocomplete="off" placeholder="6.75"/></label>
           </div>
+          <div class="bb-figures" id="bbScenarios" aria-label="Values at different cap rates" hidden></div>
           <p class="bb-note" id="bbIncomeOut"></p>
           <p class="bb-err" id="bbIncErr" hidden></p>
         </details>
@@ -170,6 +173,7 @@ function renderBovBody(boot) {
 
       <section class="bb-card" aria-labelledby="bbH5">
         <h2 id="bbH5"><span class="bb-n">5</span>In your words</h2>
+        <p class="bb-note">First drafts use your current figures, including any income you enter. Review the wording after changing the numbers.</p>
         <div class="bb-f"><span class="bb-lab"><label for="bbSummary">How you reached the value</label>
           <button type="button" class="bb-link" id="bbSummaryDraft">Write a first draft</button></span>
           <textarea id="bbSummary" rows="5"></textarea></div>
@@ -281,11 +285,21 @@ body>main.wrap{min-height:100vh;max-width:1320px}
 .bb-c em.none{font-weight:400;color:var(--ink-faint)}
 .bb-c.off b,.bb-c.off em{color:var(--ink-3);font-weight:500}
 .bb-c .bb-x{grid-column:3;grid-row:1 / span 2}
-.bb-suggest{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:var(--r-lg);
+.bb-suggest-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bb-suggest{display:grid;gap:12px;padding:12px;border-radius:var(--r-lg);
   background:var(--wash);border:1px solid var(--line)}
 .bb-suggest p{margin:0;font-size:var(--text-small);line-height:1.5;color:var(--ink-body)}
 .bb-suggest b{color:var(--ink)}
-.bb-suggest>:last-child{flex:none}
+.bb-suggest-head>:last-child{flex:none}
+.bb-figures{display:flex;gap:6px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.bb-figures>div{flex:1 1 108px;display:grid;gap:3px;padding:9px 6px;text-align:center;overflow-wrap:anywhere;
+  border:1px solid var(--line);border-radius:var(--r-md);background:var(--card);font-size:var(--text-label);color:var(--ink-3)}
+.bb-figures b{font-size:var(--text-small);font-weight:600;color:var(--ink)}
+.bb-figures .bb-base,.bb-figures .bb-base b{background:var(--ink);color:var(--paper)}
+.bb-caution{margin:0;padding:10px 12px;border-radius:var(--r-md);background:var(--warn-bg);color:var(--warn-text);
+  font-size:var(--text-small);line-height:1.5}
+.bb-fold[open]>.bb-row{margin:10px 0}
+.bb-fold .bb-figures{margin-bottom:8px}
 .bb-brand{margin:0;font-size:var(--text-compact);color:var(--ink);line-height:1.5}
 .bb-brand span{display:block;font-size:var(--text-small);color:var(--ink-3)}
 .bb-sws{display:flex;gap:8px;flex-wrap:wrap}
@@ -326,7 +340,8 @@ body>main.wrap{min-height:100vh;max-width:1320px}
 @media (max-width:640px){
   .bb-row,.bb-row.two{grid-template-columns:minmax(0,1fr)}
   .bb-bar{flex-direction:column;align-items:stretch}
-  .bb-suggest{flex-direction:column;align-items:flex-start}
+  .bb-suggest-head{flex-direction:column;align-items:flex-start}
+  .bb-figures>div{flex-basis:100%;grid-auto-flow:column;align-items:center;justify-content:space-between;padding:9px 12px}
   .bb-prev{padding:12px 12px 0;max-height:50vh}
 }
 </style>

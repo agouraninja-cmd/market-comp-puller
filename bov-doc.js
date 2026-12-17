@@ -389,6 +389,34 @@
     return { noi: noi.value, cap: cap.value, value: roundValue(noi.value / (cap.value / 100)) };
   }
 
+  // Hold annual NOI fixed. Only the broker's own rate goes on the BOV.
+  function incomeScenarios(draft) {
+    const inc = incomeValue(draft);
+    if (!inc) return [];
+    return [-0.5, 0, 0.5].map((delta) => {
+      if (!delta) return { cap: inc.cap, value: inc.value, base: true };
+      const cap = Number((inc.cap + delta).toPrecision(12));
+      if (!(cap > 0 && cap <= 30)) return null;
+      return { cap, value: roundValue(inc.noi / (cap / 100)), base: false };
+    }).filter(Boolean);
+  }
+
+  // Advice only. A broker may intentionally list above or below the range.
+  function pricingNotes(op, sug) {
+    if (op.list == null || Object.keys(op.errors).length) return [];
+    const notes = [];
+    if (op.low != null && op.high != null && (op.list < op.low || op.list > op.high)) {
+      const above = op.list > op.high;
+      const difference = Math.abs(op.list - (above ? op.high : op.low));
+      notes.push("List price is " + fmtMoney(difference) + (above ? " above" : " below") + " your range.");
+    }
+    if (sug && (op.list < sug.low || op.list > sug.high)) {
+      notes.push((notes.length ? "It is " : "List price is ") + (op.list > sug.high ? "above " : "below ") +
+        (sug.single ? "the value indicated by the sales." : "the comparable sales range."));
+    }
+    return notes;
+  }
+
   // The three figures the broker typed, read. `errors` names each one that
   // cannot be read or does not make sense beside the others.
   function opinion(draft) {
@@ -434,36 +462,45 @@
   function starterSummary(draft, comps) {
     const s = draft.subject, chosen = chosenComps(draft, comps), b = saleBasis(chosen, s.type);
     const op = opinion(draft), size = subjectSize(draft);
-    const where = marketOfAddress(s.address) || "the area";
     const parts = [];
     if (b.n) {
-      const span = b.from && b.to && b.from !== b.to ? " that closed between " + shortDate(b.from) + " and " + shortDate(b.to)
-        : b.to ? " from " + shortDate(b.to) : "";
-      parts.push("This opinion is based on " + b.n + " comparable " + s.type.toLowerCase() + " sale" + (b.n === 1 ? "" : "s") + " in and around " + where + span +
+      const sales = chosen.filter((c) => c.property_type === s.type && saleRate(c) != null);
+      const dated = sales.every((c) => isoDate(c.deal_date));
+      const span = !dated ? "" : shortDate(b.from) !== shortDate(b.to) ? " that closed between " + shortDate(b.from) + " and " + shortDate(b.to)
+        : " from " + shortDate(b.to);
+      const markets = [...new Set(sales.map((c) => marketOfAddress(c.address) || c.market || ""))];
+      const where = markets.length <= 2 && !markets.includes("") ? " in " + markets.join(" and ") : "";
+      parts.push("This opinion is based on " + b.n + " comparable " + s.type.toLowerCase() + " sale" + (b.n === 1 ? "" : "s") + where + span +
         (b.n === 1 || b.low === b.high ? ", at " + fmtRate(b.median, b.unit) + "."
           : ", at " + bare(b.low, b.unit) + " to " + fmtRate(b.high, b.unit) + ", with a median of " + fmtRate(b.median, b.unit) + "."));
     }
+    const inc = incomeValue(draft);
+    if (inc) parts.push("At a " + inc.cap + "% cap rate, annual net operating income of " + fmtMoney(inc.noi) + " indicates a value of " + fmtMoney(inc.value) + ".");
     if (op.low != null && op.high != null) {
-      parts.push("Weighing those sales against the property’s size, age, location and condition, we believe it would sell for between " +
-        fmtMoney(op.low) + " and " + fmtMoney(op.high) +
-        (size ? " (" + bare(op.low / size, b.unit) + " to " + fmtRate(op.high / size, b.unit) + ")" : "") + " in today’s market." +
-        (op.list != null ? " We recommend bringing it to market at " + fmtMoney(op.list) + "." : ""));
+      parts.push(op.low === op.high ? "Our opinion of value is " + fmtMoney(op.low) + "." :
+        "We believe the property would sell for between " + fmtMoney(op.low) + " and " + fmtMoney(op.high) +
+        (size ? " (" + bare(op.low / size, b.unit) + " to " + fmtRate(op.high / size, b.unit) + ")" : "") + " in today’s market.");
     }
+    if (op.list != null) parts.push("We recommend bringing it to market at " + fmtMoney(op.list) + ".");
     return parts.join(" ");
   }
 
-  function starterStrategy(draft) {
+  function starterStrategy(draft, comps) {
     const op = opinion(draft);
-    const lead = op.list != null
-      ? "We recommend listing the property at " + fmtMoney(op.list) + ". That price sits inside the range the comparable sales support, leaves room to negotiate, and should draw serious buyers early."
-      : "We recommend pricing the property inside the range the comparable sales support, so it draws serious buyers early.";
+    const basis = saleBasis(chosenComps(draft, comps), draft.subject.type);
+    const sug = suggestValue(basis, subjectSize(draft));
+    let lead = op.list != null ? "We recommend listing the property at " + fmtMoney(op.list) + "."
+      : "We recommend setting a list price after reviewing the available evidence with the owner.";
+    if (op.list != null && sug && sug.likely > 0) {
+      const gap = op.list - sug.likely;
+      lead += " This is " + (gap ? fmtMoney(Math.abs(gap)) + (gap > 0 ? " above" : " below") : "equal to") +
+        (basis.n === 1 ? " the indication from the one comparable sale." : " the value indicated by the median sale rate.");
+    }
     return lead + "\n\n" +
-      "Our marketing plan:\n" +
-      "• Professional photography and a full offering package\n" +
-      "• Listing on the commercial listing services, with direct outreach to the buyers and brokers active in this market\n" +
-      "• Signage on the property and a targeted email campaign\n" +
-      "• A report to you every two weeks on showings, inquiries and feedback\n\n" +
-      "On this plan we would expect to be under contract within 90 to 120 days of launch.";
+      "Our proposed marketing plan\n" +
+      "• Prepare photographs and an offering package with the property details and supporting evidence.\n" +
+      "• Reach buyers and brokers active in this market through listing services and direct outreach.\n" +
+      "• Review inquiries, tours and offers with the owner before adjusting the pricing strategy.";
   }
 
   // ---- the document ----------------------------------------------------------
@@ -763,7 +800,7 @@
     blankDraft, cleanDraft, okPhoto,
     isLandType, unitOfType, subjectSize,
     manualComp, saleRate, rentRate, median,
-    rankComps, suggestComps, chosenComps, saleBasis, roundValue, suggestValue, incomeValue, opinion, readiness,
+    rankComps, suggestComps, chosenComps, saleBasis, roundValue, suggestValue, incomeValue, incomeScenarios, pricingNotes, opinion, readiness,
     starterSummary, starterStrategy,
     limitingConditions, fileName, preparerOf, documentHtml, documentCss, accentOf,
   };

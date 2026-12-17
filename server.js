@@ -9574,7 +9574,7 @@ async function ownerFetchPage(url) {
 }
 async function ownerCheckPeople(people) {
   const list = people || [];
-  const urls = [...new Set(list.filter((p) => p.source_url && (p.phone || p.email)).map((p) => p.source_url))];
+  const urls = [...new Set(list.filter((p) => p.source_url && (p.phone || p.email || p.name)).map((p) => p.source_url))];
   const pages = new Map();
   let timer;
   const budget = new Promise((resolve) => { timer = setTimeout(resolve, BOV_PAGE_BUDGET_MS); });
@@ -9587,7 +9587,20 @@ async function ownerCheckPeople(people) {
   clearTimeout(timer);
   // Snapshot: a fetch that lands after the budget changes nothing.
   const read = new Map(pages);
-  return list.map((p) => OWNERLOOKUP.checkPerson(p, p.source_url ? read.get(p.source_url) : null));
+  return list.map((p) => {
+    const page = read.get(p.source_url);
+    // A named contact's own business page can publish a work email the
+    // search missed. Require one unambiguous published match on that domain.
+    if (page && page.ok && !p.email && BOVDESK.cleanName(p.name)) {
+      const match = BOVDESK.pageEmailCheck(p, page);
+      const email = OWNERLOOKUP.cleanEmail(match.email);
+      const host = OWNERLOOKUP.hostOf(p.source_url);
+      if (email && match.email_check === "match" && email.endsWith("@" + host)) {
+        return OWNERLOOKUP.checkPerson({ ...p, email, email_from_page: true }, page);
+      }
+    }
+    return OWNERLOOKUP.checkPerson(p, page);
+  });
 }
 // What a member has used this UTC month, counted off their own rows.
 async function ownerLookupAllowance(userId) {
@@ -32053,13 +32066,6 @@ const server = http.createServer((req, res) =>
       if (!user) return;
       let body;
       try { body = await readJsonBody(req); } catch (_) { return sendJson(res, 400, { error: "Bad request." }); }
-      const address = OWNERLOOKUP.cleanAddress(body.address);
-      const type = VAULT.PROPERTY_TYPES.includes(body.type) ? body.type : "";
-      const refusal = OWNERLOOKUP.lookupRefusal({ address, type });
-      if (refusal) return sendJson(res, 400, { error: refusal });
-
-      const now = new Date().toISOString();
-      const key = OWNERLOOKUP.addressKey(address);
       const mineRows = `owner_lookups?user_id=eq.${encodeURIComponent(user.id)}`;
       const answer = (row, extra) => ({
         id: row.id, address: row.address, type: row.property_type || "",
@@ -32067,6 +32073,24 @@ const server = http.createServer((req, res) =>
         useNote: OWNERLOOKUP.USE_NOTE, ...extra,
       });
 
+      // A history click opens that exact snapshot, even after 90 days.
+      // Never fall through to a billed search if the row is unavailable.
+      if (body && Object.hasOwn(body, "reopen")) {
+        if (typeof body.reopen !== "string" || !isUuidish(body.reopen)) {
+          return sendJson(res, 400, { error: "Choose a lookup from your history." });
+        }
+        const row = ((await sbRequest("GET", `${mineRows}&id=eq.${body.reopen}&select=${recentSel}&limit=1`)) || [])[0];
+        if (!row) return sendJson(res, 404, { error: "That lookup is unavailable. No lookup was used." });
+        return sendJson(res, 200, answer(row, { cached: true, allowance: await ownerLookupAllowance(user.id) }));
+      }
+
+      const address = OWNERLOOKUP.cleanAddress(body.address);
+      const type = VAULT.PROPERTY_TYPES.includes(body.type) ? body.type : "";
+      const refusal = OWNERLOOKUP.lookupRefusal({ address, type });
+      if (refusal) return sendJson(res, 400, { error: refusal });
+
+      const now = new Date().toISOString();
+      const key = OWNERLOOKUP.addressKey(address);
       // The member's own answer for this building, if it is fresh enough.
       // `fresh: true` (the "Look again" button) skips it and spends a lookup.
       if (body.fresh !== true) {

@@ -1620,3 +1620,25 @@ test("Home carries no Reports tab and no Sharing card, and reads no shares", () 
   const org = serverSrc.match(/const DESK_BOOT_ORG_URLS = \(id\) => \[[\s\S]*?\n\];/)[0];
   assert.ok(!org.includes("`/api/org/shelf?id=${id}`"), "Home's boot still waits on the shelf");
 });
+
+test("contact search finds a folded row by notes and unformatted phone, without another read", async () => {
+  const contacts = Array.from({ length: 12 }, (_, i) => CT(i));
+  Object.assign(contacts[11], { phone: "(208) 555-2244", notes: "Manager · 1450 Eagle Road" });
+  const ctx = loadContacts({ body: { contacts } });
+  await ctx.render();
+  const field = ctx.dom.el("contactSearch");
+  for (const query of ["eAgLe 2085552244", "manager 555.2244", "P11@X.COM", "Person 11"]) {
+    field.value = query;
+    await field.fire("input");
+    assert.equal(ctx.dom.text("contactMatches"), "1 of 12 shown");
+    assert.match(ctx.dom.text("contactRows"), /Person 11/);
+  }
+  field.value = "absent";
+  await field.fire("input");
+  assert.match(ctx.dom.text("contactMatches"), /No matches/);
+  field.value = "";
+  await field.fire("input");
+  assert.equal(ctx.dom.hidden("contactMatches"), true);
+  assert.equal(ctx.dom.el("contactRows").children.length, 2);
+  assert.equal(ctx.fetch.log.length, 1);
+});

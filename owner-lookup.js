@@ -91,7 +91,7 @@ const PEOPLE_SEARCH_HOSTS = [
 
 // The words that ride with every answer. One copy, so the screen, the tests
 // and the rules file cannot drift.
-const USE_NOTE = "From public records and public web pages, as found today. Check it before you rely on it. " +
+const USE_NOTE = "From public records and public web pages, as of the lookup date. Check it before you rely on it. " +
   "Before calling a personal number, check the National Do Not Call Registry, and never auto-dial or text it. " +
   "A marketing email needs your postal address and a way to opt out. " +
   "Not for tenant screening, credit, employment or insurance decisions.";
@@ -226,7 +226,8 @@ function finderPrompt({ address, type }) {
     `"people" = up to ${MAX_PEOPLE} people or companies a broker could contact about this property, most useful first. "name" = a person's full name, or "" when only a company is known. "role" = what they are to this property, like "Manager of the owning LLC", "Property manager" or "Leasing contact". "company" = their company. "phone" and "email" = exactly as the page at source_url states them, or "". "source_url" = the page where you read that person and their contact details.`,
     `"note" = one short sentence, under 200 characters, on anything a reader must know, like "The county lists a different owner than the leasing flyer." No advice.`,
     ``,
-    `If you cannot find the owner of record, return {"owner":{"name":""},"people":[],"note":"<why>"}.`,
+    `Match the street number, street, city and state. Check the latest transfer before relying on an older filing. Prefer direct business contacts over a switchboard. Do not list a tenant, a former broker or a similarly named company.`,
+    `If the county record is unavailable, leave owner.name empty and explain why in note. For a confirmed commercial property only, still include a current manager or leasing contact whose own page explicitly names this property and their role. Cite that page and never call them the owner. Otherwise return an empty people array.`,
   ].join("\n");
 }
 
@@ -321,7 +322,10 @@ function parseAnswer(text) {
   let dropped = 0;
   for (const raw of Array.isArray(obj.people) ? obj.people : []) {
     const p = cleanPerson(raw);
-    if (!p) { dropped++; continue; }
+    // Without a recorded owner, only show a sourced management or leasing lead.
+    if (!p || (!owner && (!p.source_url || !/\b(manag(?:er|ement|ing)|leasing)\b/i.test(p.role)))) {
+      dropped++; continue;
+    }
     const k = personKey(p);
     if (seen.has(k)) continue;
     seen.add(k);

@@ -461,3 +461,26 @@ test("with saving not switched on, the page offers no Save and works from the br
   assert.ok(JSON.parse(p.storage["cnBov1:abc123"]).drafts._, "the draft was not kept in the browser");
   assert.ok(!p.calls.some((c) => c.method === "POST"));
 });
+
+test("sales and cap scenarios respond to edits without overwriting the broker's price or blocking print", async () => {
+  const p = run();
+  await p.settle();
+  p.type("bbAddr", "8400 W Fairview Ave, Boise, ID");
+  p.type("bbSize", "45000");
+  p.els.bbUse.click();
+  assert.match(p.els.bbSaleFigures.textContent, /Median\$3,900,000/);
+  p.type("bbList", "4300000");
+  assert.match(p.els.bbPricingNotes.textContent, /above your range/);
+  p.type("bbNoi", "270000");
+  p.type("bbCap", "6.75");
+  assert.match(p.els.bbScenarios.textContent, /6\.25% cap.*6\.75% cap.*7\.25% cap/);
+  assert.equal(p.els.bbList.value, "4300000");
+  assert.equal(p.els.bbPrint.disabled, false);
+  p.els.bbStrategyDraft.click();
+  assert.match(p.els.bbStrategy.value, /\$400,000 above/);
+  p.type("bbList", "3900000");
+  p.type("bbCap", "");
+  assert.equal(p.els.bbPricingNotes.textContent, "");
+  assert.equal(p.els.bbScenarios.textContent, "");
+  assert.equal(p.calls.some((c) => c.method === "POST"), false);
+});
